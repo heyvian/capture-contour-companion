@@ -54,6 +54,7 @@ final class CaptureView extends GLSurfaceView {
     void setSubjectTracking(boolean enabled) {
         queueEvent(() -> {
             renderer.subjectTracking = enabled;
+            if (renderer.mode == ScanMode.OBJECT) return;
             renderer.subject.clear();
             renderer.lastAttempt = 0;
             renderer.showMarker(null, 0);
@@ -62,8 +63,9 @@ final class CaptureView extends GLSurfaceView {
 
     void selectSubject(float x, float y) {
         queueEvent(() -> {
-            if (!renderer.subjectTracking) return;
+            if (renderer.mode == ScanMode.OBJECT ? renderer.anchor != null : !renderer.subjectTracking) return;
             renderer.subject.select(new SubjectTracker.ScreenPoint(x, y));
+            renderer.appearance = null;
             renderer.lastAttempt = 0;
         });
     }
@@ -103,6 +105,7 @@ final class CaptureView extends GLSurfaceView {
         private float selectedHeight;
         private float floor = Float.NEGATIVE_INFINITY;
         private SparseFusion fusion;
+        private SubjectAppearance appearance;
         private boolean recording;
         private boolean textureBound;
         private boolean dimensionsChanged;
@@ -174,15 +177,12 @@ final class CaptureView extends GLSurfaceView {
                 try (Image photo = photoFrame(frame, camera)) {
                     if (mode == ScanMode.PHOTO) {
                         photoStatus();
-                    } else if (subjectTracking) {
+                    } else if (subjectTracking || mode == ScanMode.OBJECT) {
                         trackedCapture(frame, camera, photo);
                     } else if (recording) {
                         capture(frame, camera, photo);
                     } else if (fusion == null) {
-                        String hint = mode == ScanMode.OBJECT
-                                ? "Center the subject. Start about an arm’s length away."
-                                : "Aim at a textured surface and move slowly to the side.";
-                        updateStatus("Ready to scan", hint);
+                        updateStatus("Ready to scan", "Aim at a textured surface and move slowly to the side.");
                     }
                 }
                 if (lastStatus != null) updateStatus(lastStatus.title(), lastStatus.hint());
@@ -202,8 +202,9 @@ final class CaptureView extends GLSurfaceView {
             long time = frame.getTimestamp();
             Pose pose = camera.getPose();
             if (!photos.wantsFrame(time, pose)) return null;
-            SubjectTracker.Projection at = subjectTracking ? subject.project(frame, pose, width, height) : null;
-            if (subjectTracking && at == null) return null;
+            boolean useSubject = subjectTracking || mode == ScanMode.OBJECT;
+            SubjectTracker.Projection at = useSubject ? subject.project(frame, pose, width, height) : null;
+            if (useSubject && at == null) return null;
             Image image;
             try {
                 image = frame.acquireCameraImage();
@@ -259,7 +260,7 @@ final class CaptureView extends GLSurfaceView {
                 try (Image confidence = frame.acquireRawDepthConfidenceImage();
                      Image full = frame.acquireDepthImage16Bits();
                      Image color = photo == null ? frame.acquireCameraImage() : null) {
-                    integrate(frame, cameraPose, new DepthFrame(frame, full, photo == null ? color : photo), depth, confidence);
+                    integrate(cameraPose, new DepthFrame(frame, full, photo == null ? color : photo), depth, confidence);
                 }
             } catch (NotYetAvailableException waitingForDepth) {
                 if (frames == 0) {
@@ -272,7 +273,7 @@ final class CaptureView extends GLSurfaceView {
             long time = frame.getTimestamp();
             if (!subject.hasSelection()) {
                 showMarker(null, time);
-                updateStatus("Tap your subject", "Choose a textured area on the object you want to scan.");
+                updateStatus("Tap your subject", "Tap well inside the object’s outline, away from any nearby clutter.");
                 return;
             }
             Pose cameraPose = camera.getPose();
@@ -309,14 +310,22 @@ final class CaptureView extends GLSurfaceView {
                     at = subject.project(frame, cameraPose, width, height);
                     if (at == null) return;
                 }
-                FocusQuality.Result quality = subject.check(data, frame, at);
+                if (mode == ScanMode.OBJECT && appearance == null) {
+                    appearance = data.appearance(at.u(), at.v(), at.meters());
+                    if (appearance == null) {
+                        updateStatus("Finding the selected surface", "Hold steady or tap farther from the subject’s edge.");
+                        return;
+                    }
+                }
+                FocusQuality.Result quality = subjectTracking ? subject.check(data, frame, at) : FocusQuality.Result.SHARP;
                 showMarker(new Marker(at.screen(), quality), time);
-                if (!reportFocus(quality)) return;
+                if (subjectTracking && !reportFocus(quality)) return;
+                if (!subjectTracking && !recording) updateStatus("Subject ready", "Tap Start scan to begin.");
                 if (!recording || previousPose != null && !viewpointChanged(previousPose, cameraPose)) return;
 
                 try (Image depth = frame.acquireRawDepthImage16Bits();
                      Image confidence = frame.acquireRawDepthConfidenceImage()) {
-                    if (depth.getTimestamp() != rawTimestamp) integrate(frame, cameraPose, data, depth, confidence);
+                    if (depth.getTimestamp() != rawTimestamp) integrate(cameraPose, data, depth, confidence);
                 } catch (NotYetAvailableException waitingForRawDepth) {
                     // A sharp camera view can arrive before a new depth measurement.
                 }
@@ -334,17 +343,17 @@ final class CaptureView extends GLSurfaceView {
                 case SHARP -> updateStatus(recording ? "Capturing sharp views" : "Subject ready",
                         recording ? "Move slowly and keep the marker on the subject." : "Tap Start scan to begin.");
             }
-            return quality == FocusQuality.Result.SHARP;
+            return quality == FocusQuality.Result.SHARP || mode == ScanMode.OBJECT && quality == FocusQuality.Result.LOW_DETAIL;
         }
 
-        private void integrate(Frame frame, Pose cameraPose, DepthFrame data, Image depth, Image confidence) {
-            if (anchor == null && !anchorScan(frame, cameraPose, data)) return;
+        private void integrate(Pose cameraPose, DepthFrame data, Image depth, Image confidence) {
+            if (anchor == null && !anchorScan(cameraPose)) return;
             anchor.getPose().inverse().compose(cameraPose).toMatrix(cameraToScan, 0);
             ForegroundMask mask = null;
             if (mode == ScanMode.OBJECT) {
                 findSupportPlane();
                 float[] center = cameraPose.inverse().transformPoint(anchor.getPose().getTranslation());
-                mask = data.foreground(cameraToScan, center, objectSize.radius, floor, mode.farDepth);
+                mask = data.foreground(cameraToScan, center, objectSize.radius, floor, mode.farDepth, appearance);
             }
             data.integrate(fusion, depth, confidence, cameraToScan, mode.farDepth, mask);
             rawTimestamp = depth.getTimestamp();
@@ -364,25 +373,24 @@ final class CaptureView extends GLSurfaceView {
             }
         }
 
-        private boolean anchorScan(Frame frame, Pose pose, DepthFrame data) {
+        private boolean anchorScan(Pose pose) {
             if (mode == ScanMode.SPACE) {
                 anchor = session.createAnchor(Pose.makeTranslation(pose.getTranslation()));
                 fusion = new SparseFusion(mode);
                 return true;
             }
 
-            float[] point = subjectTracking ? pose.inverse().transformPoint(subject.translation())
-                    : data.tappedSubject(frame, width * .5f, height * .5f, mode.farDepth);
+            float[] point = pose.inverse().transformPoint(subject.translation());
             if (point == null || point[2] >= -.15f) {
-                updateStatus("Finding the subject", "Center the reticle on the object and move slightly to the side.");
+                updateStatus("Finding the subject", "Keep the tapped surface in view and move slightly to the side.");
                 return false;
             }
             selectedHeight = pose.transformPoint(point)[1];
             // Center the crop slightly behind the visible surface so it includes the back of the object.
-            float factor = 1 + Math.min(objectSize.radius * .30f, -.35f * point[2]) / -point[2];
+            float factor = 1 + Math.min(objectSize.radius * .65f, .24f) / -point[2];
             for (int axis = 0; axis < 3; axis++) point[axis] *= factor;
             anchor = session.createAnchor(Pose.makeTranslation(pose.transformPoint(point)));
-            fusion = new SparseFusion(objectSize.voxel, objectSize.radius);
+            fusion = new SparseFusion(objectSize.voxel, objectSize.radius, true);
             return true;
         }
 

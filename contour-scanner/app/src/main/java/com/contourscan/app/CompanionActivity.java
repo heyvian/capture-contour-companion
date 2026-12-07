@@ -2,7 +2,6 @@ package com.contourscan.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.job.JobScheduler;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
@@ -45,6 +44,7 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -85,6 +85,9 @@ public final class CompanionActivity extends Activity {
     private boolean running;
     private boolean refreshing;
     private boolean staging;
+    private boolean resumeUploads;
+    private Network previousWifi;
+    private Network previousNetwork;
     private final Runnable polling = new Runnable() {
         @Override public void run() {
             if (!running) return;
@@ -199,6 +202,7 @@ public final class CompanionActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         running = true;
+        resumeUploads = true;
         polling.run();
     }
 
@@ -245,8 +249,13 @@ public final class CompanionActivity extends Activity {
         populatePCs();
         List<PcClient.Pc> current = pcs;
         boolean wifiOnly = store.wifiOnly();
+        boolean resume = resumeUploads;
+        resumeUploads = false;
         work.execute(() -> {
-            Network network = PcRouting.network(this, wifiOnly, null);
+            Network wifiRoute = PcRouting.network(this, true, null);
+            Network anyRoute = PcRouting.network(this, false, null);
+            resumeTransfers(resume, wifiRoute, anyRoute);
+            Network network = wifiOnly ? wifiRoute : anyRoute;
             Map<String, PcClient.Status> seen = network == null ? Collections.emptyMap() : PcRouting.scan(current, network);
             Map<PcClient.Pc, List<PcClient.Result>> jobs = new LinkedHashMap<>();
             if (network != null) for (PcClient.Pc pc : current) {
@@ -267,6 +276,19 @@ public final class CompanionActivity extends Activity {
                 render();
             });
         });
+    }
+
+    private void resumeTransfers(boolean resume, Network wifiRoute, Network anyRoute) {
+        boolean wifiAvailable = wifiRoute != null && (resume || !Objects.equals(wifiRoute, previousWifi));
+        boolean networkAvailable = anyRoute != null && (resume || !Objects.equals(anyRoute, previousNetwork));
+        previousWifi = wifiRoute;
+        previousNetwork = anyRoute;
+        if (!resume && !wifiAvailable && !networkAvailable) return;
+        for (RemoteStore.Transfer transfer : store.transfers()) {
+            if (!transfer.pending()) continue;
+            if (resume) PcUploadService.schedule(this, transfer);
+            if (transfer.wifi() ? wifiAvailable : networkAvailable) sendNow(transfer);
+        }
     }
 
     private void render() {
@@ -295,20 +317,21 @@ public final class CompanionActivity extends Activity {
         transferCards.removeAllViews();
         List<RemoteStore.Transfer> transfers = store.transfers();
         if (transfers.isEmpty()) add(transferCards, text("Queued uploads will appear here.", 14, MUTED, false), 7);
-        JobScheduler scheduler = getSystemService(JobScheduler.class);
+        Network wifiRoute = PcRouting.network(this, true, null);
         for (int i = 0; i < Math.min(10, transfers.size()); i++) {
             var transfer = transfers.get(i);
             LinearLayout card = card();
             add(card, text(transfer.photos() + " photos", 15, TEXT, true), 0);
             String note = transfer.detail();
-            if (note.isEmpty() || transfer.wifi() && PcRouting.network(this, true, null) == null
-                    && (transfer.state().equals("waiting") || transfer.state().equals("sending"))) {
-                note = transfer.wifi() ? "Queued · waits for Wi-Fi" : "Queued · any connection";
+            boolean sending = PcUploadService.isSending(transfer);
+            if (transfer.pending()) {
+                if (sending && !transfer.state().equals("sending")) note = "Checking connection to the PC…";
+                else if (!sending && transfer.wifi() && wifiRoute == null) note = "Waiting for a Wi-Fi route to your PC";
+                else if (!sending && (note.isEmpty() || transfer.state().equals("sending"))) note = "Ready to retry";
             }
             add(card, text(note, 13, MUTED, false), 4);
-            if (scheduler != null && transfer.state().equals("waiting")
-                    && scheduler.getPendingJob(transfer.schedule()) == null) {
-                add(card, button("Schedule upload", false, () -> schedule(transfer)), 4);
+            if (transfer.pending() && !sending && (!transfer.wifi() || wifiRoute != null)) {
+                add(card, button("Retry now", false, () -> retry(transfer)), 4);
             }
             if (!transfer.state().equals("sent")) {
                 add(card, button("Remove upload", false, () -> remove(transfer)), 3);
@@ -510,6 +533,7 @@ public final class CompanionActivity extends Activity {
                 RemoteStore.Transfer transfer = captured == null ? store.stage(chosen, target, quality, useSplit, wifiOnly)
                         : store.stageCaptured(captured, target, quality, useSplit, wifiOnly);
                 boolean scheduled = PcUploadService.schedule(this, transfer);
+                if (PcRouting.network(this, wifiOnly, null) != null) sendNow(transfer);
                 ui.post(() -> {
                     staging = false;
                     if (isDestroyed()) return;
@@ -517,7 +541,7 @@ public final class CompanionActivity extends Activity {
                     draft = null;
                     draftCount = 0;
                     render();
-                    toast(scheduled ? "Photo scan queued." : "Photos saved. Tap Schedule upload to retry.");
+                    toast(scheduled ? "Photo scan queued." : "Photos saved. You can retry from Transfers.");
                 });
             } catch (IOException | SecurityException error) {
                 ui.post(() -> {
@@ -530,9 +554,16 @@ public final class CompanionActivity extends Activity {
         });
     }
 
-    private void schedule(RemoteStore.Transfer transfer) {
-        if (PcUploadService.schedule(this, transfer)) render();
-        else toast("Could not schedule the upload.");
+    private void retry(RemoteStore.Transfer transfer) {
+        PcUploadService.schedule(this, transfer);
+        sendNow(transfer);
+        render();
+    }
+
+    private void sendNow(RemoteStore.Transfer transfer) {
+        PcUploadService.sendNow(this, transfer, () -> ui.post(() -> {
+            if (!isDestroyed()) render();
+        }));
     }
 
     private void chooseDestination(PcClient.Pc pc, PcClient.Result result) {

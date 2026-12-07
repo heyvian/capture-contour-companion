@@ -425,7 +425,10 @@ public final class MainActivity extends Activity {
         Reticle guide = new Reticle();
         final CaptureView[] current = new CaptureView[1];
         current[0] = new CaptureView(this, session, mode, objectSize, draft, status -> {
-            if (capture == current[0]) updateCapture(status);
+            if (capture == current[0]) {
+                if (mode == ScanMode.OBJECT && status.frames() > 0) guide.selectionLocked = true;
+                updateCapture(status);
+            }
         }, marker -> {
             if (capture == current[0]) guide.setMarker(marker);
         });
@@ -460,11 +463,16 @@ public final class MainActivity extends Activity {
         add(panel, statusHint, 4, -2);
         add(panel, statusCount, 7, -2);
         subjectTracking = new Switch(this);
-        subjectTracking.setText(R.string.subject_tracking);
+        if (mode == ScanMode.OBJECT) {
+            guide.setTracking(true);
+            subjectTracking.setText("Pause on blurry views");
+        } else {
+            subjectTracking.setText(R.string.subject_tracking);
+        }
         subjectTracking.setTextColor(TEXT);
         subjectTracking.setMinHeight(dp(48));
         subjectTracking.setOnCheckedChangeListener((view, enabled) -> {
-            guide.setTracking(enabled);
+            if (mode != ScanMode.OBJECT) guide.setTracking(enabled);
             current[0].setSubjectTracking(enabled);
         });
         if (mode != ScanMode.PHOTO) add(panel, subjectTracking, 4, 48);
@@ -499,7 +507,8 @@ public final class MainActivity extends Activity {
             case SPACE -> points + "  ·  " + status.frames() + " viewpoints";
         });
         if (startedCapture) {
-            setEnabled(captureButton, status.photos() >= PcClient.MIN_PHOTOS || status.samples() >= 40);
+            boolean hasDepth = status.samples() >= 40 && (captureMode != ScanMode.OBJECT || status.frames() >= 3);
+            setEnabled(captureButton, status.photos() >= PcClient.MIN_PHOTOS || hasDepth);
         }
     }
 
@@ -654,14 +663,14 @@ public final class MainActivity extends Activity {
                 ? String.format(Locale.getDefault(), "Point cloud  ·  %,d points", mesh.vertices())
                 : String.format(Locale.getDefault(), "Mesh  ·  %,d triangles", mesh.faces());
         details.addView(label(topology, 15, TEXT, true));
+        if (draft != null) add(details, label("On-device depth preview", 13, MUTED, false), 4, -2);
         String spans = String.format(Locale.getDefault(), "Bounds  %.2f × %.2f × %.2f m",
                 mesh.extent(0), mesh.extent(1), mesh.extent(2));
         add(details, label(spans, 13, MUTED, false), 4, -2);
         add(page, details, 10, -2);
-        add(page, action("Export model", true, this::chooseFormat), 10, 52);
-        if (draft != null && !draft.photos().isEmpty()) {
-            add(page, action("Send captured photos to PC", false, () -> reviewCameraPhotos(draft)), 7, 48);
-        }
+        boolean canSend = draft != null && draft.photos().size() >= PcClient.MIN_PHOTOS;
+        if (canSend) add(page, action("Send captured photos to PC", true, () -> reviewCameraPhotos(draft)), 10, 52);
+        add(page, action("Export model", !canSend, this::chooseFormat), 8, 48);
     }
 
     private void reviewCameraPhotos(PhotoDraft draft) {
@@ -842,6 +851,7 @@ public final class MainActivity extends Activity {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final int touchSlop;
         private boolean tracking;
+        private boolean selectionLocked;
         private CaptureView.Marker marker;
         private float touchX;
         private float touchY;
@@ -873,7 +883,7 @@ public final class MainActivity extends Activity {
         }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
-            if (!tracking || processing) return false;
+            if (!tracking || processing || selectionLocked) return false;
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN -> {
                     touchX = event.getX();
@@ -897,7 +907,7 @@ public final class MainActivity extends Activity {
 
         @Override public boolean performClick() {
             super.performClick();
-            if (!tracking || processing || capture == null) return false;
+            if (!tracking || processing || selectionLocked || capture == null) return false;
             SubjectTracker.ScreenPoint point = tap == null ? new SubjectTracker.ScreenPoint(.5f, .5f) : tap;
             tap = null;
             setMarker(new CaptureView.Marker(point, null));

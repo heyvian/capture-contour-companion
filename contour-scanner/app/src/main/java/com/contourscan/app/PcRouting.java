@@ -18,8 +18,10 @@ final class PcRouting {
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         if (manager == null) return null;
         Network active = manager.getActiveNetwork();
-        if (!wifiOnly) return scheduled == null ? active : scheduled;
+        if (!wifiOnly) return active == null ? scheduled : active;
         if (isWifi(manager, active)) return active;
+        NetworkCapabilities activeCaps = active == null ? null : manager.getNetworkCapabilities(active);
+        if (activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null;
         if (isWifi(manager, scheduled)) return scheduled;
         for (Network option : manager.getAllNetworks()) {
             if (isWifi(manager, option)) return option;

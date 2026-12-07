@@ -28,6 +28,7 @@ final class SparseFusion {
     private final float[] weight = new float[GRID_CAPACITY];
     private final int[] color = new int[GRID_CAPACITY];
     private final int[] observedFrame = new int[GRID_CAPACITY];
+    private final byte[] observations;
     private final int[] occupied = new int[MAX_CELLS];
     private int occupiedCount;
     private int frameIndex;
@@ -40,8 +41,13 @@ final class SparseFusion {
     }
 
     SparseFusion(float step, float radius) {
+        this(step, radius, false);
+    }
+
+    SparseFusion(float step, float radius, boolean confirmSurface) {
         this.step = step;
         this.radiusSquared = radius * radius;
+        observations = confirmSurface ? new byte[GRID_CAPACITY] : null;
     }
 
     void beginFrame() {
@@ -89,6 +95,7 @@ final class SparseFusion {
             int slot = slot(ix, iy, iz, true);
             if (slot < 0 || observedFrame[slot] == frameIndex) continue;
             observedFrame[slot] = frameIndex;
+            if (observations != null && observations[slot] < 2) observations[slot]++;
             frameUpdates++;
             float centerX = center(ix) - x;
             float centerY = center(iy) - y;
@@ -107,7 +114,20 @@ final class SparseFusion {
     }
 
     MeshData points(int limit) {
-        int count = Math.min(limit, nearSurfaceCount);
+        return points(limit, false);
+    }
+
+    private MeshData points(int limit, boolean confirmedOnly) {
+        int eligible = nearSurfaceCount;
+        if (confirmedOnly) {
+            eligible = 0;
+            for (int i = 0; i < occupiedCount; i++) {
+                int slot = occupied[i];
+                if (observations[slot] >= 2 && Math.abs(distance[slot]) <= .35f
+                        && center(unpack(keys[slot] - 1, 12)) >= floor) eligible++;
+            }
+        }
+        int count = Math.min(limit, eligible);
         float[] positions = new float[count * 3];
         int[] colors = new int[count];
         int index = 0;
@@ -115,9 +135,10 @@ final class SparseFusion {
         for (int i = 0; i < occupiedCount && index < count; i++) {
             int slot = occupied[i];
             if (Math.abs(distance[slot]) > 0.35f) continue;
+            if (confirmedOnly && observations[slot] < 2) continue;
             long key = keys[slot] - 1;
             if (center(unpack(key, 12)) < floor) continue;
-            if ((long) seen++ * count / nearSurfaceCount != index) continue;
+            if ((long) seen++ * count / eligible != index) continue;
             positions[index * 3] = center(unpack(key, 24));
             positions[index * 3 + 1] = center(unpack(key, 12));
             positions[index * 3 + 2] = center(unpack(key, 0));
@@ -151,9 +172,14 @@ final class SparseFusion {
                 if (distance[slot] > 0f) positives++;
             }
             if (!complete || positives == 0 || positives == cube.length) continue;
+            if (observations != null) {
+                int supported = 0;
+                for (int slot : cube) if (observations[slot] >= 2) supported++;
+                if (supported < 4) continue;
+            }
             for (int[] tetra : TETRAHEDRA) output.tetrahedron(cube, tetra);
         }
-        if (output.triangles.size == 0) return points(MAX_CELLS);
+        if (output.triangles.size == 0) return points(MAX_CELLS, observations != null);
         return new MeshData(output.positions.copy(), output.colors.copy(), output.triangles.copy());
     }
 

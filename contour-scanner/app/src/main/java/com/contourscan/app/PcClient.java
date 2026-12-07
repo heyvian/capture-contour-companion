@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -93,6 +94,8 @@ final class PcClient {
     static final class Cancel {
         private volatile boolean stopped;
         private volatile HttpsURLConnection connection;
+        private BooleanSupplier routeAvailable;
+        private long lastRouteCheck;
 
         void stop() {
             stopped = true;
@@ -101,7 +104,22 @@ final class PcClient {
         }
 
         void check() throws IOException {
-            if (stopped || Thread.currentThread().isInterrupted()) throw new IOException("Transfer paused.");
+            if (stopped()) throw new IOException("Transfer paused.");
+            long now = System.nanoTime();
+            if (routeAvailable != null && now - lastRouteCheck >= 250_000_000L) {
+                lastRouteCheck = now;
+                if (!routeAvailable.getAsBoolean()) throw new IOException("The Wi-Fi route changed.");
+            }
+        }
+
+        void requireRoute(BooleanSupplier available) throws IOException {
+            routeAvailable = available;
+            lastRouteCheck = System.nanoTime() - 250_000_000L;
+            check();
+        }
+
+        boolean stopped() {
+            return stopped || Thread.currentThread().isInterrupted();
         }
 
         void attach(HttpsURLConnection current) throws IOException {

@@ -50,7 +50,7 @@ final class ForegroundMask {
 
     private static int add(int[] depth, int[] connected, int[] queue, int end, int index, int nearby) {
         int value = depth[index];
-        if (value == 0 || connected[index] != 0 || Math.abs(value - nearby) > Math.max(25, nearby / 30)) {
+        if (value == 0 || connected[index] != 0 || Math.abs(value - nearby) > Math.max(16, nearby / 40)) {
             return end;
         }
         connected[index] = value;

@@ -47,6 +47,10 @@ final class RemoteStore {
         Transfer update(String target, String state, String detail) {
             return new Transfer(id, schedule, created, photos, target, quality, split, wifi, state, detail);
         }
+
+        boolean pending() {
+            return !state.equals("sent") && !state.equals("error");
+        }
     }
 
     RemoteStore(Context context) {
@@ -113,8 +117,15 @@ final class RemoteStore {
     }
 
     Transfer transfer(String id) {
-        for (Transfer item : transfers()) if (item.id().equals(id)) return item;
-        return null;
+        if (id == null) return null;
+        synchronized (LOCK) {
+            try {
+                byte[] data = new AtomicFile(new File(directory, id + ".json")).readFully();
+                return Transfer.parse(new JSONObject(new String(data, StandardCharsets.UTF_8)));
+            } catch (IOException | JSONException error) {
+                return null;
+            }
+        }
     }
 
     Transfer stage(List<Uri> photos, String target, String quality, boolean split, boolean wifi)
@@ -190,6 +201,15 @@ final class RemoteStore {
                 file.failWrite(out);
                 throw new IOException("Could not record the upload.", error);
             }
+        }
+    }
+
+    boolean updatePending(Transfer transfer) throws IOException {
+        synchronized (LOCK) {
+            Transfer previous = transfer(transfer.id());
+            if (previous == null || !previous.pending()) return false;
+            save(transfer);
+            return true;
         }
     }
 

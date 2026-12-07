@@ -104,7 +104,24 @@ final class DepthFrame {
         }, Math.round(center[0]), Math.round(center[1]), radius, color.getWidth(), color.getHeight());
     }
 
-    ForegroundMask foreground(float[] cameraToScan, float[] localCenter, float radius, float floor, float farDepth) {
+    SubjectAppearance appearance(float u, float v, float meters) {
+        int seedX = Math.round(u * dense.width);
+        int seedY = Math.round(v * dense.height);
+        int reach = Math.max(2, Math.min(8, Math.round(.018f * focal[0] * dense.width / (meters * reference[0]))));
+        int[] samples = new int[(2 * reach + 1) * (2 * reach + 1)];
+        int count = 0;
+        for (int y = Math.max(0, seedY - reach); y <= Math.min(dense.height - 1, seedY + reach); y++) {
+            for (int x = Math.max(0, seedX - reach); x <= Math.min(dense.width - 1, seedX + reach); x++) {
+                int depth = dense.depth(x, y);
+                if (Math.abs(depth - meters * 1000) > Math.max(18, meters * 30)) continue;
+                samples[count++] = yuvAt((x + .5f) / dense.width, (y + .5f) / dense.height);
+            }
+        }
+        return SubjectAppearance.from(samples, count);
+    }
+
+    ForegroundMask foreground(float[] cameraToScan, float[] localCenter, float radius, float floor, float farDepth,
+                              SubjectAppearance appearance) {
         int width = dense.width;
         int height = dense.height;
         int[] depth = new int[width * height];
@@ -129,10 +146,14 @@ final class DepthFrame {
                 float lx = cameraToScan[12] + d * (cameraToScan[0] * dx + cameraToScan[4] * dy - cameraToScan[8]);
                 float ly = cameraToScan[13] + d * (cameraToScan[1] * dx + cameraToScan[5] * dy - cameraToScan[9]);
                 float lz = cameraToScan[14] + d * (cameraToScan[2] * dx + cameraToScan[6] * dy - cameraToScan[10]);
-                if (ly >= floor && lx * lx + ly * ly + lz * lz <= limit) depth[y * width + x] = mm;
+                if (ly >= floor && lx * lx + ly * ly + lz * lz <= limit
+                        && appearance.includes(yuvAt((x + .5f) / width, (y + .5f) / height))) {
+                    depth[y * width + x] = mm;
+                }
             }
         }
-        return ForegroundMask.around(width, height, depth, seedX, seedY, Math.max(4, width / 13));
+        int search = Math.round(.35f * radius * focal[0] / (meters * scaleX));
+        return ForegroundMask.around(width, height, depth, seedX, seedY, Math.max(3, search));
     }
 
     void integrate(SparseFusion fusion, Image rawDepth, Image rawConfidence, float[] cameraToScan,
@@ -172,30 +193,35 @@ final class DepthFrame {
                             || Math.abs(plane.depth(x + 1, y) - millimeters) > edgeLimit
                             || Math.abs(plane.depth(x, y - 1) - millimeters) > edgeLimit
                             || Math.abs(plane.depth(x, y + 1) - millimeters) > edgeLimit) continue;
-                    sampleWeight = .20f;
+                    sampleWeight = mask == null ? .20f : .13f;
                 }
                 float dx = (x * scaleX - principal[0]) / focal[0];
                 float rx = matrix[0] * dx + matrix[4] * dy - matrix[8];
                 float ry = matrix[1] * dx + matrix[5] * dy - matrix[9];
                 float rz = matrix[2] * dx + matrix[6] * dy - matrix[10];
                 float depth = millimeters / 1000f;
-                int rgb = colorAt((x + .5f) / width, (y + .5f) / height);
+                int rgb = rgb(yuvAt((x + .5f) / width, (y + .5f) / height));
                 fusion.integrate(matrix[12] + rx * depth, matrix[13] + ry * depth,
                         matrix[14] + rz * depth, rx, ry, rz, rgb, sampleWeight);
             }
         }
     }
 
-    private int colorAt(float u, float v) {
+    private int yuvAt(float u, float v) {
         float topX = imageCorners[0] + u * (imageCorners[2] - imageCorners[0]);
         float bottomX = imageCorners[4] + u * (imageCorners[6] - imageCorners[4]);
         float topY = imageCorners[1] + u * (imageCorners[3] - imageCorners[1]);
         float bottomY = imageCorners[5] + u * (imageCorners[7] - imageCorners[5]);
         int x = Math.max(0, Math.min(color.getWidth() - 1, (int) (topX + v * (bottomX - topX))));
         int y = Math.max(0, Math.min(color.getHeight() - 1, (int) (topY + v * (bottomY - topY))));
-        int luma = yPlane.byteAt(x, y);
-        int cb = uPlane.byteAt(x / 2, y / 2) - 128;
-        int cr = vPlane.byteAt(x / 2, y / 2) - 128;
+        return (yPlane.byteAt(x, y) << 16) | (uPlane.byteAt(x / 2, y / 2) << 8)
+                | vPlane.byteAt(x / 2, y / 2);
+    }
+
+    private static int rgb(int yuv) {
+        int luma = yuv >> 16;
+        int cb = (yuv >> 8 & 255) - 128;
+        int cr = (yuv & 255) - 128;
         int red = clamp(luma + ((359 * cr) >> 8));
         int green = clamp(luma - ((88 * cb + 183 * cr) >> 8));
         int blue = clamp(luma + ((454 * cb) >> 8));
