@@ -1,6 +1,6 @@
 # Contour Scanner
 
-Contour is an Android 3D scanner prototype. It turns camera depth and color into a metric mesh or point cloud on the phone. Live capture requires Android 8 or newer, OpenGL ES 3, and a rear camera with [ARCore Depth support](https://developers.google.com/ar/devices). Google Play Services for AR may need an initial install or update. The built-in sample can be viewed and exported on devices without ARCore Depth.
+Contour is an Android 3D scanner prototype. It turns camera depth and color into a metric mesh or point cloud on the phone. Live capture requires Android 8 or newer, OpenGL ES 3, and a rear camera with [ARCore Depth support](https://developers.google.com/ar/devices). Google Play Services for AR may need an initial install or update.
 
 ## Try a scan
 
@@ -30,13 +30,9 @@ For optional PC processing, generate an Android pairing invitation in Companion,
 
 Open **Updates** on the home screen to check GitHub Releases. Contour verifies a signed release manifest and the APK checksum. Enable automatic Wi-Fi downloads to prepare updates while Contour is open. Android asks you to approve installation.
 
-Open the sample from Home and choose **Import PLY** to replace it on your phone. The file picker accepts a PLY of up to 16 MiB.
-
 ## Build
 
 Use Android Studio or the Gradle wrapper with JDK 17 or newer and Android SDK 35.
-
-To bundle a sample, place a colored mesh named `contour-sample.ply` in an assets directory outside the checkout and add `-PcontourSampleAssets=/path/to/sample/assets` to the build. Contour saves the sample on first launch so subsequent updates can open it from the home screen.
 
 ```sh
 ./gradlew assembleDebug

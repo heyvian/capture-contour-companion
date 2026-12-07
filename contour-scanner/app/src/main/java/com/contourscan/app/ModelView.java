@@ -20,7 +20,7 @@ final class ModelView extends GLSurfaceView {
     private final int touchSlop;
     private final ScaleGestureDetector scale;
 
-    ModelView(Context context, MeshData mesh, boolean interactive) {
+    ModelView(Context context, MeshData mesh) {
         super(context);
         setEGLContextClientVersion(3);
         setEGLConfigChooser(8, 8, 8, 0, 24, 0);
@@ -29,8 +29,7 @@ final class ModelView extends GLSurfaceView {
         setRenderer(orbit);
         setRenderMode(RENDERMODE_WHEN_DIRTY);
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
-        setContentDescription(interactive
-                ? "3D preview. Drag to rotate, pinch to zoom, or tap to reset." : null);
+        setContentDescription("3D preview. Drag to rotate, pinch to zoom, or tap to reset.");
         scale = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector detector) {
                 float factor = detector.getScaleFactor();
@@ -39,20 +38,18 @@ final class ModelView extends GLSurfaceView {
                 return true;
             }
         });
-        if (interactive) {
-            setOnClickListener(view -> {
-                queueEvent(() -> {
-                    orbit.yaw = .62f;
-                    orbit.pitch = .38f;
-                    orbit.zoom = 1f;
-                });
-                requestRender();
+        setOnClickListener(view -> {
+            queueEvent(() -> {
+                orbit.yaw = .62f;
+                orbit.pitch = .38f;
+                orbit.zoom = 1f;
             });
-            setOnTouchListener((view, event) -> {
-                if (event.getActionMasked() == MotionEvent.ACTION_UP && !moved) view.performClick();
-                return onOrbitTouch(event);
-            });
-        }
+            requestRender();
+        });
+        setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_UP && !moved) view.performClick();
+            return onOrbitTouch(event);
+        });
     }
 
     private boolean onOrbitTouch(MotionEvent event) {
