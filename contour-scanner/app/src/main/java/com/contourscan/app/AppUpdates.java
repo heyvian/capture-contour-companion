@@ -43,6 +43,7 @@ import javax.net.ssl.HttpsURLConnection;
 final class AppUpdates {
     static final int ALLOW_INSTALL = 148;
     private static final String RELEASES = "https://github.com/heyvian/capture-contour-companion/releases/";
+    private static final String UPDATE_CHANNEL = "https://raw.githubusercontent.com/heyvian/capture-contour-companion/app-updates/";
     private static final int MAX_MANIFEST = 8192;
     private static final long CHECK_INTERVAL = 6 * 60 * 60 * 1000L;
     private static final long MAX_APK = 150L << 20;
@@ -283,7 +284,7 @@ final class AppUpdates {
     }
 
     private byte[] getManifest() throws IOException {
-        HttpsURLConnection request = github(RELEASES + "latest/download/update.json", null);
+        HttpsURLConnection request = releaseOrChannel("latest/download/update.json", "update.json", null);
         try (InputStream in = request.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             PcClient.copy(in, out, MAX_MANIFEST, null);
             return out.toByteArray();
@@ -297,7 +298,8 @@ final class AppUpdates {
         File destination = new File(folder, release.file());
         if (validFile(destination, release)) return destination;
         File temporary = File.createTempFile("download-", ".part", folder);
-        HttpsURLConnection request = github(RELEASES + "download/v" + release.version() + "/" + release.file(), network);
+        String versioned = "v" + release.version() + "/" + release.file();
+        HttpsURLConnection request = releaseOrChannel("download/" + versioned, versioned, network);
         try {
             MessageDigest hash = MessageDigest.getInstance("SHA-256");
             try (InputStream in = request.getInputStream();
@@ -364,7 +366,7 @@ final class AppUpdates {
             String host = uri.getHost();
             if (!"https".equals(uri.getScheme()) || uri.getUserInfo() != null
                     || !("github.com".equals(host) || "release-assets.githubusercontent.com".equals(host)
-                    || "objects.githubusercontent.com".equals(host))) break;
+                    || "objects.githubusercontent.com".equals(host) || "raw.githubusercontent.com".equals(host))) break;
             URL url = uri.toURL();
             HttpsURLConnection request = (HttpsURLConnection) (network == null ? url.openConnection()
                     : network.openConnection(url));
@@ -381,5 +383,14 @@ final class AppUpdates {
             route = uri.resolve(redirect).toString();
         }
         throw new IOException("Unexpected GitHub Releases redirect.");
+    }
+
+    private static HttpsURLConnection releaseOrChannel(String releasePath, String channelPath, Network network)
+            throws IOException {
+        try {
+            return github(RELEASES + releasePath, network);
+        } catch (IOException releaseUnavailable) {
+            return github(UPDATE_CHANNEL + channelPath, network);
+        }
     }
 }

@@ -24,6 +24,7 @@ import (
 var appVersion = "0.2.3"
 
 const updateRepo = "https://github.com/heyvian/capture-contour-companion/releases/"
+const updateChannel = "https://raw.githubusercontent.com/heyvian/capture-contour-companion/app-updates/"
 
 //go:embed update_public_key.txt
 var releasePublicKey string
@@ -54,7 +55,7 @@ func githubReleaseGet(ctx context.Context, endpoint string) (*http.Response, err
 	client := &http.Client{CheckRedirect: func(next *http.Request, chain []*http.Request) error {
 		host := next.URL.Hostname()
 		if len(chain) >= 5 || next.URL.Scheme != "https" ||
-			host != "github.com" && host != "release-assets.githubusercontent.com" && host != "objects.githubusercontent.com" {
+			host != "github.com" && host != "release-assets.githubusercontent.com" && host != "objects.githubusercontent.com" && host != "raw.githubusercontent.com" {
 			return errors.New("Unexpected GitHub Releases redirect.")
 		}
 		return nil
@@ -74,10 +75,18 @@ func githubReleaseGet(ctx context.Context, endpoint string) (*http.Response, err
 	return resp, nil
 }
 
+func releaseOrChannel(ctx context.Context, releasePath, channelPath string) (*http.Response, error) {
+	response, err := githubReleaseGet(ctx, updateRepo+releasePath)
+	if err == nil {
+		return response, nil
+	}
+	return githubReleaseGet(ctx, updateChannel+channelPath)
+}
+
 func readAppRelease(ctx context.Context) (appRelease, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	resp, err := githubReleaseGet(ctx, updateRepo+"latest/download/update.json")
+	resp, err := releaseOrChannel(ctx, "latest/download/update.json", "update.json")
 	if err != nil {
 		return appRelease{}, err
 	}
@@ -135,7 +144,8 @@ func downloadAppRelease(ctx context.Context, root string, release appRelease) (s
 	if verifyUpdateFile(out, release.Windows) {
 		return out, nil
 	}
-	resp, err := githubReleaseGet(ctx, updateRepo+"download/v"+release.Version+"/"+release.Windows.File)
+	versioned := "v" + release.Version + "/" + release.Windows.File
+	resp, err := releaseOrChannel(ctx, "download/"+versioned, versioned)
 	if err != nil {
 		return "", err
 	}
