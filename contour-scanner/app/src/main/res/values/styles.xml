@@ -2,6 +2,8 @@
     <string name="app_name">Contour Scanner</string>
     <string name="updates">Updates</string>
     <string name="update_available">Update available</string>
+    <string name="review_send">Review and send</string>
+    <string name="saving_camera_photos">Saving camera photos</string>
     <string name="finish_scan">Finish</string>
     <string name="building_model">Building your model</string>
     <string name="combining_surfaces">Combining captured surfaces on this device.</string>

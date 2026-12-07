@@ -15,7 +15,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -38,9 +37,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +49,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class CompanionActivity extends Activity {
+    static final String EXTRA_CAMERA_DRAFT = "camera-draft";
     private static final int BACKGROUND = 0xff101513;
     private static final int PANEL = 0xff1b2520;
     private static final int BORDER = 0xff35463d;
@@ -60,6 +62,8 @@ public final class CompanionActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService work = Executors.newSingleThreadExecutor();
     private final ArrayList<Uri> photos = new ArrayList<>();
+    private PhotoDraft draft;
+    private int draftCount;
     private final Map<String, PcClient.Status> status = new LinkedHashMap<>();
     private final Map<PcClient.Pc, List<PcClient.Result>> recent = new LinkedHashMap<>();
     private RemoteStore store;
@@ -99,6 +103,10 @@ public final class CompanionActivity extends Activity {
             savePC = saved.getString("savePC");
             saveID = saved.getString("saveID");
         }
+        String draftId = saved == null ? getIntent().getStringExtra(EXTRA_CAMERA_DRAFT)
+                : saved.getString(EXTRA_CAMERA_DRAFT);
+        draft = PhotoDraft.find(this, draftId);
+        if (draft != null) draftCount = draft.photos().size();
         ScrollView scroller = new ScrollView(this);
         scroller.setBackgroundColor(BACKGROUND);
         scroller.setFillViewport(true);
@@ -131,11 +139,12 @@ public final class CompanionActivity extends Activity {
         LinearLayout form = card();
         add(form, text("Photograph a still subject from different angles with plenty of overlap.", 14, MUTED, false), 0);
         LinearLayout buttons = row();
-        buttons.addView(button("Open camera", false, this::openCamera), new LinearLayout.LayoutParams(0, -2, 1));
+        buttons.addView(button("Auto-capture photos", false, this::openCamera), new LinearLayout.LayoutParams(0, -2, 1));
         LinearLayout.LayoutParams pickSize = new LinearLayout.LayoutParams(0, -2, 1);
         pickSize.leftMargin = dp(8);
         buttons.addView(button("Choose JPEGs", false, this::pickPhotos), pickSize);
         add(form, buttons, 8);
+        add(form, button("Saved camera scans", false, this::chooseCameraDraft), 4);
         photoCount = text("", 13, MUTED, false);
         add(form, photoCount, 5);
         add(form, text("Processing PC", 14, TEXT, true), 10);
@@ -151,6 +160,7 @@ public final class CompanionActivity extends Activity {
         add(form, text("Quality", 14, TEXT, true), 5);
         qualityPicker = new Spinner(this);
         qualityPicker.setAdapter(adapter(Arrays.asList("Balanced", "High detail")));
+        qualityPicker.setSelection(saved != null ? saved.getInt("quality", 0) : draft == null ? 0 : 1);
         form.addView(qualityPicker, new LinearLayout.LayoutParams(-1, dp(48)));
         qualityPicker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { updateForm(); }
@@ -183,6 +193,7 @@ public final class CompanionActivity extends Activity {
         page.addView(resultCards);
         populatePCs();
         render();
+        if (draft != null) scroller.post(() -> scroller.smoothScrollTo(0, form.getTop() - dp(16)));
     }
 
     @Override protected void onResume() {
@@ -208,6 +219,8 @@ public final class CompanionActivity extends Activity {
         out.putString("selected", selected);
         out.putString("savePC", savePC);
         out.putString("saveID", saveID);
+        out.putInt("quality", qualityPicker.getSelectedItemPosition());
+        if (draft != null) out.putString(EXTRA_CAMERA_DRAFT, draft.id());
     }
 
     private void populatePCs() {
@@ -330,11 +343,15 @@ public final class CompanionActivity extends Activity {
 
     private void updateForm() {
         if (recommendation == null || split == null || submit == null) return;
-        photoCount.setText(photos.isEmpty() ? "Choose 12 to 250 JPEG photos." : photos.size() + " photos selected");
+        int count = selectionCount();
+        photoCount.setText(count == 0 ? "Choose or capture at least 12 photos."
+                : count + (draft == null ? " photos selected" : " captured photos")
+                + (count < PcClient.MIN_PHOTOS ? " · Need at least 12" : ""));
         var best = selected.isEmpty() ? PcRouting.best(status, quality(), false) : status.get(selected);
         var splitBest = selected.isEmpty() ? PcRouting.best(status, quality(), true) : best;
-        boolean worthwhile = PcRouting.splitRecommended(photos.size(), splitBest, status);
-        String hint = best == null ? "Contour can wait for an available PC."
+        boolean worthwhile = PcRouting.splitRecommended(count, splitBest, status);
+        String hint = pcs.isEmpty() ? "Pair a PC to send these photos."
+                : best == null ? "Contour can wait for an available PC."
                 : selected.isEmpty() ? "Suggested PC · " + best.name() : "Selected PC · " + best.name();
         if (worthwhile) hint += "\nSplit suggested · " + splitBest.name() + " and "
                 + status.get(splitBest.partner()).name() + " are ready.";
@@ -342,9 +359,12 @@ public final class CompanionActivity extends Activity {
         recommendation.setText(hint);
         split.setEnabled(worthwhile);
         if (!worthwhile) split.setChecked(false);
-        submit.setEnabled(!staging && !pcs.isEmpty() && photos.size() >= PcClient.MIN_PHOTOS
-                && photos.size() <= PcClient.MAX_PHOTOS);
+        submit.setEnabled(!staging && !pcs.isEmpty() && count >= PcClient.MIN_PHOTOS && count <= PcClient.MAX_PHOTOS);
         submit.setAlpha(submit.isEnabled() ? 1f : .52f);
+    }
+
+    private int selectionCount() {
+        return draft == null ? photos.size() : draftCount;
     }
 
     private String quality() {
@@ -424,8 +444,47 @@ public final class CompanionActivity extends Activity {
     }
 
     private void openCamera() {
-        try { startActivity(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)); }
-        catch (ActivityNotFoundException error) { toast("Open your camera app and take a set of photos."); }
+        startActivity(new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_START_PC_SCAN, true));
+    }
+
+    private void chooseCameraDraft() {
+        if (staging) return;
+        List<PhotoDraft> drafts = PhotoDraft.list(this);
+        if (drafts.isEmpty()) {
+            message("No saved camera scans", "Use Auto-capture photos to save a set here.");
+            return;
+        }
+        String[] names = new String[drafts.size()];
+        DateFormat date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
+        for (int i = 0; i < names.length; i++) {
+            PhotoDraft item = drafts.get(i);
+            names[i] = item.photos().size() + " photos · " + date.format(new Date(item.updated()));
+        }
+        new AlertDialog.Builder(this).setTitle("Saved camera scans").setItems(names, (ignored, index) -> {
+            PhotoDraft item = drafts.get(index);
+            new AlertDialog.Builder(this).setTitle(names[index])
+                    .setPositiveButton("Use for this scan", (dialog, button) -> {
+                        draft = item;
+                        draftCount = item.photos().size();
+                        photos.clear();
+                        qualityPicker.setSelection(1);
+                        updateForm();
+                    })
+                    .setNeutralButton("Delete photos", (dialog, button) -> confirmDeleteDraft(item))
+                    .setNegativeButton("Cancel", null).show();
+        }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void confirmDeleteDraft(PhotoDraft item) {
+        new AlertDialog.Builder(this).setTitle("Delete these camera photos?")
+                .setPositiveButton("Delete", (dialog, button) -> {
+                    item.discard();
+                    if (draft != null && draft.id().equals(item.id())) {
+                        draft = null;
+                        draftCount = 0;
+                    }
+                    updateForm();
+                }).setNegativeButton("Cancel", null).show();
     }
 
     private void pickPhotos() {
@@ -437,7 +496,7 @@ public final class CompanionActivity extends Activity {
     }
 
     private void submit() {
-        if (staging || photos.size() < PcClient.MIN_PHOTOS || photos.size() > PcClient.MAX_PHOTOS) return;
+        if (staging || selectionCount() < PcClient.MIN_PHOTOS || selectionCount() > PcClient.MAX_PHOTOS) return;
         staging = true;
         updateForm();
         String target = selected;
@@ -445,14 +504,18 @@ public final class CompanionActivity extends Activity {
         boolean useSplit = split.isChecked();
         boolean wifiOnly = wifi.isChecked();
         List<Uri> chosen = new ArrayList<>(photos);
+        PhotoDraft captured = draft;
         work.execute(() -> {
             try {
-                RemoteStore.Transfer transfer = store.stage(chosen, target, quality, useSplit, wifiOnly);
+                RemoteStore.Transfer transfer = captured == null ? store.stage(chosen, target, quality, useSplit, wifiOnly)
+                        : store.stageCaptured(captured, target, quality, useSplit, wifiOnly);
                 boolean scheduled = PcUploadService.schedule(this, transfer);
                 ui.post(() -> {
                     staging = false;
                     if (isDestroyed()) return;
                     photos.clear();
+                    draft = null;
+                    draftCount = 0;
                     render();
                     toast(scheduled ? "Photo scan queued." : "Photos saved. Tap Schedule upload to retry.");
                 });
@@ -499,6 +562,8 @@ public final class CompanionActivity extends Activity {
             return;
         }
         if (request == PICK_PHOTOS && result == RESULT_OK && data != null) {
+            draft = null;
+            draftCount = 0;
             photos.clear();
             ClipData picked = data.getClipData();
             if (picked != null) {

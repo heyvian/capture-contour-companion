@@ -33,6 +33,7 @@ final class SparseFusion {
     private int frameIndex;
     private int frameUpdates;
     private int nearSurfaceCount;
+    private float floor = Float.NEGATIVE_INFINITY;
 
     SparseFusion(ScanMode mode) {
         this(mode.voxel, mode.radius);
@@ -60,10 +61,22 @@ final class SparseFusion {
         return nearSurfaceCount;
     }
 
+    void cutFloor(float localY) {
+        if (localY <= floor) return;
+        floor = localY;
+        nearSurfaceCount = 0;
+        for (int i = 0; i < occupiedCount; i++) {
+            int slot = occupied[i];
+            if (Math.abs(distance[slot]) <= .35f && center(unpack(keys[slot] - 1, 12)) >= floor) {
+                nearSurfaceCount++;
+            }
+        }
+    }
+
     // Ray is expressed in scan coordinates per meter of optical-axis depth.
     void integrate(float x, float y, float z, float rayX, float rayY, float rayZ,
                    int rgb, float confidence) {
-        if (x * x + y * y + z * z > radiusSquared) return;
+        if (y < floor || x * x + y * y + z * z > radiusSquared) return;
         float rayLengthSquared = rayX * rayX + rayY * rayY + rayZ * rayZ;
         float truncation = step * 2.5f;
         float depthStride = step * 0.7f / (float) Math.sqrt(rayLengthSquared);
@@ -72,6 +85,7 @@ final class SparseFusion {
             int ix = (int) Math.floor((x + rayX * along) / step);
             int iy = (int) Math.floor((y + rayY * along) / step);
             int iz = (int) Math.floor((z + rayZ * along) / step);
+            if (center(iy) < floor) continue;
             int slot = slot(ix, iy, iz, true);
             if (slot < 0 || observedFrame[slot] == frameIndex) continue;
             observedFrame[slot] = frameIndex;
@@ -101,8 +115,9 @@ final class SparseFusion {
         for (int i = 0; i < occupiedCount && index < count; i++) {
             int slot = occupied[i];
             if (Math.abs(distance[slot]) > 0.35f) continue;
-            if ((long) seen++ * count / nearSurfaceCount != index) continue;
             long key = keys[slot] - 1;
+            if (center(unpack(key, 12)) < floor) continue;
+            if ((long) seen++ * count / nearSurfaceCount != index) continue;
             positions[index * 3] = center(unpack(key, 24));
             positions[index * 3 + 1] = center(unpack(key, 12));
             positions[index * 3 + 2] = center(unpack(key, 0));
@@ -121,6 +136,7 @@ final class SparseFusion {
             int x = unpack(key, 24);
             int y = unpack(key, 12);
             int z = unpack(key, 0);
+            if (center(y) < floor) continue;
             cube[0] = first;
             int positives = distance[first] > 0f ? 1 : 0;
             boolean complete = true;

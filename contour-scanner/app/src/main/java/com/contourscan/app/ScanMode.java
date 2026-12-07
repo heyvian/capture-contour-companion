@@ -1,7 +1,8 @@
 package com.contourscan.app;
 
 enum ScanMode {
-    OBJECT("Object", "Furniture, sculptures and other textured objects", 0.010f, 0.7f, 2.4f),
+    PHOTO("PC photo scan", "Automatically capture photos for detailed PC reconstruction", 0f, 0f, 0f),
+    OBJECT("Object", "On-device model with foreground isolation", 0.006f, 0.39f, 2.4f),
     SPACE("Space", "Rooms, workspaces and larger surfaces", 0.026f, 7.0f, 5.0f);
 
     final String title;
@@ -17,4 +18,6 @@ enum ScanMode {
         this.radius = radius;
         this.farDepth = farDepth;
     }
+
+    boolean savesPhotos() { return this != SPACE; }
 }

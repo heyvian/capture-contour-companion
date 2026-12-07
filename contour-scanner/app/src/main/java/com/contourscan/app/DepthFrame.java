@@ -36,22 +36,14 @@ final class DepthFrame {
                 Coordinates2d.IMAGE_PIXELS, imageCorners);
     }
 
-    float[] subject(Frame frame, float screenX, float screenY, float limit) {
-        return sampleSubject(frame, screenX, screenY, limit, false);
-    }
-
     float[] tappedSubject(Frame frame, float screenX, float screenY, float limit) {
-        return sampleSubject(frame, screenX, screenY, limit, true);
-    }
-
-    private float[] sampleSubject(Frame frame, float screenX, float screenY, float limit, boolean tapped) {
         float[] texture = new float[2];
         frame.transformCoordinates2d(Coordinates2d.VIEW, new float[]{screenX, screenY},
                 Coordinates2d.TEXTURE_NORMALIZED, texture);
         if (texture[0] < 0 || texture[0] >= 1 || texture[1] < 0 || texture[1] >= 1) return null;
         int x = (int) (texture[0] * dense.width);
         int y = (int) (texture[1] * dense.height);
-        int radius = tapped ? 2 : 4;
+        int radius = 2;
         int diameter = radius * 2 + 1;
         int[] candidates = new int[diameter * diameter];
         int count = 0;
@@ -67,14 +59,14 @@ final class DepthFrame {
                 }
             }
         }
-        if (count < (tapped ? 4 : 8)) return null;
+        if (count < 4) return null;
         int selected = center;
-        if (!tapped || center < MIN_DEPTH_MM || center > limit * 1000 || centerSupport < 3) {
+        if (center < MIN_DEPTH_MM || center > limit * 1000 || centerSupport < 3) {
             // If depth disagrees at the tapped edge, wait for a clearer view instead of locking the background.
-            if (tapped && center >= MIN_DEPTH_MM && center <= limit * 1000) return null;
+            if (center >= MIN_DEPTH_MM && center <= limit * 1000) return null;
             Arrays.sort(candidates, 0, count);
             selected = candidates[count / 2];
-            if (tapped && candidates[count * 3 / 4] - candidates[count / 4] > Math.max(75, selected / 12)) {
+            if (candidates[count * 3 / 4] - candidates[count / 4] > Math.max(75, selected / 12)) {
                 return null;
             }
         }
@@ -112,21 +104,54 @@ final class DepthFrame {
         }, Math.round(center[0]), Math.round(center[1]), radius, color.getWidth(), color.getHeight());
     }
 
-    void integrate(SparseFusion fusion, Image rawDepth, Image rawConfidence, float[] cameraToScan, float farDepth) {
+    ForegroundMask foreground(float[] cameraToScan, float[] localCenter, float radius, float floor, float farDepth) {
+        int width = dense.width;
+        int height = dense.height;
+        int[] depth = new int[width * height];
+        float meters = -localCenter[2];
+        if (meters < .15f) return ForegroundMask.around(width, height, depth, -1, -1, 0);
+        float scaleX = (float) reference[0] / width;
+        float scaleY = (float) reference[1] / height;
+        int seedX = Math.round((principal[0] + focal[0] * localCenter[0] / meters) / scaleX);
+        int seedY = Math.round((principal[1] - focal[1] * localCenter[1] / meters) / scaleY);
+        if (seedX < 0 || seedX >= width || seedY < 0 || seedY >= height) {
+            return ForegroundMask.around(width, height, depth, -1, -1, 0);
+        }
+
+        float limit = radius * radius;
+        for (int y = 0; y < height; y++) {
+            float dy = (principal[1] - y * scaleY) / focal[1];
+            for (int x = 0; x < width; x++) {
+                int mm = dense.depth(x, y);
+                if (mm < MIN_DEPTH_MM || mm > farDepth * 1000) continue;
+                float d = mm / 1000f;
+                float dx = (x * scaleX - principal[0]) / focal[0];
+                float lx = cameraToScan[12] + d * (cameraToScan[0] * dx + cameraToScan[4] * dy - cameraToScan[8]);
+                float ly = cameraToScan[13] + d * (cameraToScan[1] * dx + cameraToScan[5] * dy - cameraToScan[9]);
+                float lz = cameraToScan[14] + d * (cameraToScan[2] * dx + cameraToScan[6] * dy - cameraToScan[10]);
+                if (ly >= floor && lx * lx + ly * ly + lz * lz <= limit) depth[y * width + x] = mm;
+            }
+        }
+        return ForegroundMask.around(width, height, depth, seedX, seedY, Math.max(4, width / 13));
+    }
+
+    void integrate(SparseFusion fusion, Image rawDepth, Image rawConfidence, float[] cameraToScan,
+                   float farDepth, ForegroundMask mask) {
         DepthPlane raw = new DepthPlane(rawDepth);
         Plane confidence = new Plane(rawConfidence.getPlanes()[0]);
         fusion.beginFrame();
-        integratePlane(fusion, cameraToScan, farDepth, raw, confidence);
-        integratePlane(fusion, cameraToScan, farDepth, dense, null);
+        integratePlane(fusion, cameraToScan, farDepth, raw, confidence, mask);
+        integratePlane(fusion, cameraToScan, farDepth, dense, null, mask);
     }
 
     private void integratePlane(SparseFusion fusion, float[] matrix, float farDepth,
-                                DepthPlane plane, Plane confidence) {
+                                DepthPlane plane, Plane confidence, ForegroundMask mask) {
         boolean isRaw = confidence != null;
         int width = plane.width;
         int height = plane.height;
         int limit = Math.round(farDepth * 1000);
-        int stride = Math.max(1, (int) Math.ceil(Math.sqrt(width * (double) height / 25_000)));
+        int budget = mask == null ? 25_000 : 80_000;
+        int stride = Math.max(1, (int) Math.ceil(Math.sqrt(width * (double) height / budget)));
         int margin = isRaw ? 0 : 1;
         float scaleX = (float) reference[0] / width;
         float scaleY = (float) reference[1] / height;
@@ -135,6 +160,7 @@ final class DepthFrame {
             for (int x = margin; x < width - margin; x += stride) {
                 int millimeters = plane.depth(x, y);
                 if (millimeters < MIN_DEPTH_MM || millimeters > limit) continue;
+                if (mask != null && !mask.accepts(x, y, width, height, millimeters)) continue;
                 float sampleWeight;
                 if (isRaw) {
                     int quality = confidence.byteAt(x, y);

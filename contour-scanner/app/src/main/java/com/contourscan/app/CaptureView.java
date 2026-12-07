@@ -10,6 +10,7 @@ import com.google.ar.core.Anchor;
 import com.google.ar.core.Camera;
 import com.google.ar.core.Coordinates2d;
 import com.google.ar.core.Frame;
+import com.google.ar.core.Plane;
 import com.google.ar.core.Pose;
 import com.google.ar.core.Session;
 import com.google.ar.core.TrackingState;
@@ -22,18 +23,22 @@ import javax.microedition.khronos.opengles.GL10;
 import static android.opengl.GLES30.*;
 
 final class CaptureView extends GLSurfaceView {
-    record Status(String title, String hint, int frames, int samples) {}
+    record Status(String title, String hint, int frames, int samples, int photos, boolean photoError) {}
     record Marker(SubjectTracker.ScreenPoint point, FocusQuality.Result quality) {}
+    record Scan(SparseFusion fusion, PhotoDraft draft) {}
 
     private final CaptureRenderer renderer;
+    private final PhotoRecorder photos;
 
-    CaptureView(Context context, Session session, ScanMode mode, Consumer<Status> status,
+    CaptureView(Context context, Session session, ScanMode mode, ObjectSize size, PhotoDraft draft,
+                Consumer<Status> status,
                 Consumer<Marker> marker) {
         super(context);
         setEGLContextClientVersion(3);
         setEGLConfigChooser(8, 8, 8, 0, 24, 0);
         setPreserveEGLContextOnPause(true);
-        renderer = new CaptureRenderer(session, mode, value -> post(() -> status.accept(value)),
+        photos = draft == null ? null : new PhotoRecorder(draft);
+        renderer = new CaptureRenderer(session, mode, size, value -> post(() -> status.accept(value)),
                 value -> post(() -> marker.accept(value)));
         setRenderer(renderer);
     }
@@ -63,11 +68,17 @@ final class CaptureView extends GLSurfaceView {
         });
     }
 
-    void take(Consumer<SparseFusion> callback) {
+    void take(Consumer<Scan> callback) {
         queueEvent(() -> {
             renderer.recording = false;
-            post(() -> callback.accept(renderer.fusion));
+            SparseFusion fusion = renderer.fusion;
+            if (photos == null) post(() -> callback.accept(new Scan(fusion, null)));
+            else photos.flush(draft -> post(() -> callback.accept(new Scan(fusion, draft))));
         });
+    }
+
+    void closePhotos(boolean discard) {
+        if (photos != null) photos.close(discard);
     }
 
     private final class CaptureRenderer implements Renderer {
@@ -75,6 +86,7 @@ final class CaptureView extends GLSurfaceView {
         private static final long MARKER_INTERVAL = 33_000_000L;
         private final Session session;
         private final ScanMode mode;
+        private final ObjectSize objectSize;
         private final Consumer<Status> listener;
         private final Consumer<Marker> markerListener;
         private final SubjectTracker subject;
@@ -88,6 +100,8 @@ final class CaptureView extends GLSurfaceView {
         private CameraFeed feed;
         private Anchor anchor;
         private Pose previousPose;
+        private float selectedHeight;
+        private float floor = Float.NEGATIVE_INFINITY;
         private SparseFusion fusion;
         private boolean recording;
         private boolean textureBound;
@@ -105,9 +119,11 @@ final class CaptureView extends GLSurfaceView {
         private Marker lastMarker;
         private long lastMarkerTime;
 
-        CaptureRenderer(Session session, ScanMode mode, Consumer<Status> listener, Consumer<Marker> markerListener) {
+        CaptureRenderer(Session session, ScanMode mode, ObjectSize size, Consumer<Status> listener,
+                        Consumer<Marker> markerListener) {
             this.session = session;
             this.mode = mode;
+            objectSize = size;
             this.listener = listener;
             this.markerListener = markerListener;
             subject = new SubjectTracker(session);
@@ -155,28 +171,80 @@ final class CaptureView extends GLSurfaceView {
                     updateStatus("Tracking paused", trackingHint(camera));
                     return;
                 }
-                if (subjectTracking) {
-                    trackedCapture(frame, camera);
-                } else if (recording) {
-                    capture(frame, camera);
-                } else if (fusion == null) {
-                    String hint = mode == ScanMode.OBJECT
-                            ? "Center the subject. Start about an arm’s length away."
-                            : "Aim at a textured surface and move slowly to the side.";
-                    updateStatus("Ready to scan", hint);
+                try (Image photo = photoFrame(frame, camera)) {
+                    if (mode == ScanMode.PHOTO) {
+                        photoStatus();
+                    } else if (subjectTracking) {
+                        trackedCapture(frame, camera, photo);
+                    } else if (recording) {
+                        capture(frame, camera, photo);
+                    } else if (fusion == null) {
+                        String hint = mode == ScanMode.OBJECT
+                                ? "Center the subject. Start about an arm’s length away."
+                                : "Aim at a textured surface and move slowly to the side.";
+                        updateStatus("Ready to scan", hint);
+                    }
                 }
+                if (lastStatus != null) updateStatus(lastStatus.title(), lastStatus.hint());
                 if (anchor != null) drawCloud(camera, frame.getTimestamp());
             } catch (CameraNotAvailableException | RuntimeException error) {
                 Log.e("Contour", "Capture session stopped", error);
                 failed = true;
                 showMarker(null, 0);
-                updateStatus("Camera session interrupted", frames > 0
-                        ? "Tap Finish to keep the captured surfaces."
+                updateStatus("Camera session interrupted", frames > 0 || photos != null && photos.count() > 0
+                        ? "Finish to keep what you captured."
                         : "Go back and start a new scan.");
             }
         }
 
-        private void capture(Frame frame, Camera camera) {
+        private Image photoFrame(Frame frame, Camera camera) {
+            if (!recording || photos == null) return null;
+            long time = frame.getTimestamp();
+            Pose pose = camera.getPose();
+            if (!photos.wantsFrame(time, pose)) return null;
+            SubjectTracker.Projection at = subjectTracking ? subject.project(frame, pose, width, height) : null;
+            if (subjectTracking && at == null) return null;
+            Image image;
+            try {
+                image = frame.acquireCameraImage();
+            } catch (NotYetAvailableException waitingForPhoto) {
+                return null;
+            }
+            try {
+                int x = image.getWidth() / 2;
+                int y = image.getHeight() / 2;
+                if (at != null) {
+                    float[] pixel = new float[2];
+                    frame.transformCoordinates2d(Coordinates2d.TEXTURE_NORMALIZED, new float[]{at.u(), at.v()},
+                            Coordinates2d.IMAGE_PIXELS, pixel);
+                    x = Math.round(pixel[0]);
+                    y = Math.round(pixel[1]);
+                }
+                photos.save(image, pose, time, x, y);
+                return image;
+            } catch (RuntimeException error) {
+                image.close();
+                throw error;
+            }
+        }
+
+        private void photoStatus() {
+            if (!recording) {
+                updateStatus("Ready to capture photos", "Keep a still subject centered as you move around it.");
+            } else if (photos.storageFailed()) {
+                updateStatus("Photo saving stopped", "Check your available storage. Saved photos are kept on this phone.");
+            } else if (photos.count() >= PhotoRecorder.CAPTURE_LIMIT) {
+                updateStatus("Photo set complete", "Review the photos and send them to a paired PC.");
+            } else if (photos.movingTooFast()) {
+                updateStatus("Move more slowly", "Hold the phone steady to give the camera sharper views.");
+            } else {
+                updateStatus("Capturing photos automatically", photos.count() < PcClient.MIN_PHOTOS
+                        ? "Move sideways and keep the subject in frame. Capture at least 12 photos."
+                        : "Cover the remaining sides, then review and send to PC.");
+            }
+        }
+
+        private void capture(Frame frame, Camera camera, Image photo) {
             if (fusion != null && fusion.isFull()) {
                 updateStatus("Scan area full", "Finish to save this scan.");
                 return;
@@ -190,8 +258,8 @@ final class CaptureView extends GLSurfaceView {
                 if (depth.getTimestamp() == rawTimestamp) return;
                 try (Image confidence = frame.acquireRawDepthConfidenceImage();
                      Image full = frame.acquireDepthImage16Bits();
-                     Image color = frame.acquireCameraImage()) {
-                    integrate(frame, cameraPose, new DepthFrame(frame, full, color), depth, confidence);
+                     Image color = photo == null ? frame.acquireCameraImage() : null) {
+                    integrate(frame, cameraPose, new DepthFrame(frame, full, photo == null ? color : photo), depth, confidence);
                 }
             } catch (NotYetAvailableException waitingForDepth) {
                 if (frames == 0) {
@@ -200,7 +268,7 @@ final class CaptureView extends GLSurfaceView {
             }
         }
 
-        private void trackedCapture(Frame frame, Camera camera) {
+        private void trackedCapture(Frame frame, Camera camera, Image photo) {
             long time = frame.getTimestamp();
             if (!subject.hasSelection()) {
                 showMarker(null, time);
@@ -230,8 +298,9 @@ final class CaptureView extends GLSurfaceView {
             if (time - lastAttempt < CAPTURE_INTERVAL) return;
             lastAttempt = time;
 
-            try (Image full = frame.acquireDepthImage16Bits(); Image color = frame.acquireCameraImage()) {
-                DepthFrame data = new DepthFrame(frame, full, color);
+            try (Image full = frame.acquireDepthImage16Bits();
+                 Image color = photo == null ? frame.acquireCameraImage() : null) {
+                DepthFrame data = new DepthFrame(frame, full, photo == null ? color : photo);
                 if (subject.isSelecting()) {
                     if (!subject.acquire(data, frame, cameraPose, width, height, mode.farDepth)) {
                         updateStatus("Finding subject depth", "Move slightly or tap a visible surface away from its edge.");
@@ -269,37 +338,71 @@ final class CaptureView extends GLSurfaceView {
         }
 
         private void integrate(Frame frame, Pose cameraPose, DepthFrame data, Image depth, Image confidence) {
-            if (anchor == null) {
-                float[] world;
-                if (mode == ScanMode.OBJECT && subjectTracking) {
-                    world = subject.translation();
-                } else {
-                    float[] point = mode == ScanMode.OBJECT
-                            ? data.subject(frame, width * .5f, height * .5f, mode.farDepth)
-                            : new float[]{0, 0, 0};
-                    if (point == null) {
-                        updateStatus("Finding the subject", "Keep the reticle on the surface and move to the side.");
-                        return;
-                    }
-                    world = cameraPose.transformPoint(point);
-                }
-                anchor = session.createAnchor(Pose.makeTranslation(world));
-                fusion = new SparseFusion(mode);
-            }
+            if (anchor == null && !anchorScan(frame, cameraPose, data)) return;
             anchor.getPose().inverse().compose(cameraPose).toMatrix(cameraToScan, 0);
-            data.integrate(fusion, depth, confidence, cameraToScan, mode.farDepth);
+            ForegroundMask mask = null;
+            if (mode == ScanMode.OBJECT) {
+                findSupportPlane();
+                float[] center = cameraPose.inverse().transformPoint(anchor.getPose().getTranslation());
+                mask = data.foreground(cameraToScan, center, objectSize.radius, floor, mode.farDepth);
+            }
+            data.integrate(fusion, depth, confidence, cameraToScan, mode.farDepth, mask);
             rawTimestamp = depth.getTimestamp();
             if (fusion.frameUpdates() > 0) {
                 previousPose = cameraPose;
                 frames++;
             }
-            if (subjectTracking) {
+            if (mode == ScanMode.OBJECT && fusion.frameUpdates() == 0) {
+                updateStatus("Finding foreground", "Keep the subject inside the frame and move to see another side.");
+            } else if (subjectTracking) {
                 updateStatus("Capturing sharp views", "Move slowly and keep the marker on the subject.");
             } else {
                 String hint = mode == ScanMode.OBJECT
                         ? "Circle your subject slowly. Capture different heights."
                         : "Sweep across each surface, then change your angle.";
                 updateStatus(fusion.surfaceSamples() > 0 ? "Capturing surfaces" : "Finding depth", hint);
+            }
+        }
+
+        private boolean anchorScan(Frame frame, Pose pose, DepthFrame data) {
+            if (mode == ScanMode.SPACE) {
+                anchor = session.createAnchor(Pose.makeTranslation(pose.getTranslation()));
+                fusion = new SparseFusion(mode);
+                return true;
+            }
+
+            float[] point = subjectTracking ? pose.inverse().transformPoint(subject.translation())
+                    : data.tappedSubject(frame, width * .5f, height * .5f, mode.farDepth);
+            if (point == null || point[2] >= -.15f) {
+                updateStatus("Finding the subject", "Center the reticle on the object and move slightly to the side.");
+                return false;
+            }
+            selectedHeight = pose.transformPoint(point)[1];
+            // Center the crop slightly behind the visible surface so it includes the back of the object.
+            float factor = 1 + Math.min(objectSize.radius * .30f, -.35f * point[2]) / -point[2];
+            for (int axis = 0; axis < 3; axis++) point[axis] *= factor;
+            anchor = session.createAnchor(Pose.makeTranslation(pose.transformPoint(point)));
+            fusion = new SparseFusion(objectSize.voxel, objectSize.radius);
+            return true;
+        }
+
+        private void findSupportPlane() {
+            if (Float.isFinite(floor)) return;
+            Pose center = anchor.getPose();
+            float candidate = Float.NEGATIVE_INFINITY;
+            for (Plane plane : session.getAllTrackables(Plane.class)) {
+                if (plane.getTrackingState() != TrackingState.TRACKING || plane.getSubsumedBy() != null
+                        || plane.getType() != Plane.Type.HORIZONTAL_UPWARD_FACING) continue;
+                float y = plane.getCenterPose().ty();
+                float belowSelection = selectedHeight - y;
+                if (belowSelection < .045f || belowSelection > 1.1f * objectSize.radius) continue;
+                if (plane.isPoseInPolygon(Pose.makeTranslation(center.tx(), y, center.tz()))) {
+                    candidate = Math.max(candidate, y - center.ty() + .012f);
+                }
+            }
+            if (Float.isFinite(candidate)) {
+                floor = candidate;
+                fusion.cutFloor(floor);
             }
         }
 
@@ -338,7 +441,8 @@ final class CaptureView extends GLSurfaceView {
 
         private void updateStatus(String title, String hint) {
             int samples = fusion == null ? 0 : fusion.surfaceSamples();
-            Status status = new Status(title, hint, frames, samples);
+            Status status = new Status(title, hint, frames, samples, photos == null ? 0 : photos.count(),
+                    photos != null && photos.storageFailed());
             if (status.equals(lastStatus)) return;
             lastStatus = status;
             listener.accept(status);

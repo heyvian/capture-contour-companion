@@ -10,6 +10,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -118,7 +119,25 @@ final class RemoteStore {
 
     Transfer stage(List<Uri> photos, String target, String quality, boolean split, boolean wifi)
             throws IOException {
-        if (photos.size() < PcClient.MIN_PHOTOS || photos.size() > PcClient.MAX_PHOTOS) {
+        return stagePhotos(photos.size(), index -> context.getContentResolver().openInputStream(photos.get(index)),
+                target, quality, split, wifi);
+    }
+
+    Transfer stageCaptured(PhotoDraft draft, String target, String quality, boolean split, boolean wifi)
+            throws IOException {
+        List<File> photos = draft.photos();
+        return stagePhotos(photos.size(), index -> new FileInputStream(photos.get(index)),
+                target, quality, split, wifi);
+    }
+
+    @FunctionalInterface
+    private interface PhotoSource {
+        InputStream open(int index) throws IOException;
+    }
+
+    private Transfer stagePhotos(int count, PhotoSource source, String target, String quality, boolean split,
+                                 boolean wifi) throws IOException {
+        if (count < PcClient.MIN_PHOTOS || count > PcClient.MAX_PHOTOS) {
             throw new IOException("Choose between 12 and 250 JPEG photos.");
         }
         if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
@@ -132,8 +151,8 @@ final class RemoteStore {
                     new BufferedOutputStream(new FileOutputStream(temporary)))) {
                 output.setLevel(1);
                 long remaining = PcClient.MAX_UPLOAD - (256 * 1024);
-                for (int i = 0; i < photos.size(); i++) {
-                    try (InputStream input = context.getContentResolver().openInputStream(photos.get(i))) {
+                for (int i = 0; i < count; i++) {
+                    try (InputStream input = source.open(i)) {
                         if (input == null) throw new IOException("A selected photo could not be read.");
                         output.putNextEntry(new ZipEntry(String.format(Locale.ROOT, "%04d.jpg", i + 1)));
                         remaining -= PcClient.copy(input, output, Math.min(remaining, 40L << 20), null);
@@ -147,7 +166,7 @@ final class RemoteStore {
             synchronized (LOCK) {
                 int number = prefs.getInt("next-job", 6100);
                 if (!prefs.edit().putInt("next-job", number + 1).commit()) throw new IOException("Could not reserve an upload.");
-                Transfer staged = new Transfer(id, number, System.currentTimeMillis(), photos.size(),
+                Transfer staged = new Transfer(id, number, System.currentTimeMillis(), count,
                         target, quality, split, wifi, "waiting", "");
                 save(staged);
                 return staged;

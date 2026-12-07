@@ -31,6 +31,8 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.google.ar.core.ArCoreApk;
+import com.google.ar.core.CameraConfig;
+import com.google.ar.core.CameraConfigFilter;
 import com.google.ar.core.Config;
 import com.google.ar.core.Session;
 import com.google.ar.core.exceptions.CameraNotAvailableException;
@@ -39,12 +41,14 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.text.DateFormat;
 import java.util.Date;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
+    static final String EXTRA_START_PC_SCAN = "pc-photo-scan";
     private static final int BG = Color.rgb(16, 21, 19);
     private static final int PANEL = Color.rgb(27, 37, 32);
     private static final int BORDER = Color.rgb(53, 70, 61);
@@ -66,6 +70,8 @@ public final class MainActivity extends Activity {
     private CaptureView capture;
     private ScanMode pendingMode;
     private ScanMode captureMode;
+    private ObjectSize objectSize = ObjectSize.MEDIUM;
+    private boolean discardCapturePhotos;
     private String reviewName;
     private MeshData reviewMesh;
     private ScanStore.Entry reviewEntry;
@@ -135,6 +141,10 @@ public final class MainActivity extends Activity {
         startSurface();
         if (capture == null && reviewMesh == null) appUpdates.atHome();
         if (installRequested && pendingMode != null) installAndOpen();
+        if (getIntent().getBooleanExtra(EXTRA_START_PC_SCAN, false)) {
+            getIntent().removeExtra(EXTRA_START_PC_SCAN);
+            checkDevice(ScanMode.PHOTO);
+        }
     }
 
     @Override protected void onPause() {
@@ -263,8 +273,23 @@ public final class MainActivity extends Activity {
         String[] options = new String[ScanMode.values().length];
         for (ScanMode mode : ScanMode.values()) options[mode.ordinal()] = mode.title + "\n" + mode.description;
         new AlertDialog.Builder(this).setTitle("What are you scanning?")
-                .setItems(options, (dialog, index) -> checkDevice(ScanMode.values()[index]))
+                .setItems(options, (dialog, index) -> {
+                    ScanMode mode = ScanMode.values()[index];
+                    if (mode == ScanMode.OBJECT) chooseObjectSize();
+                    else checkDevice(mode);
+                })
                 .setNegativeButton("Cancel", null).show();
+    }
+
+    private void chooseObjectSize() {
+        ObjectSize[] sizes = ObjectSize.values();
+        String[] options = new String[sizes.length];
+        for (int i = 0; i < sizes.length; i++) options[i] = sizes[i].label;
+        new AlertDialog.Builder(this).setTitle("How wide is the subject?")
+                .setItems(options, (dialog, index) -> {
+                    objectSize = sizes[index];
+                    checkDevice(ScanMode.OBJECT);
+                }).setNegativeButton("Cancel", null).show();
     }
 
     private void checkDevice(ScanMode mode) {
@@ -317,23 +342,40 @@ public final class MainActivity extends Activity {
             installRequested = false;
             Session session = new Session(this);
             boolean opened = false;
+            PhotoDraft draft = null;
             try {
-                if (!session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                ScanMode mode = pendingMode;
+                if (mode.savesPhotos()) preferPhotoResolution(session, mode);
+                if (mode != ScanMode.PHOTO && !session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
                     message("ARCore Depth unavailable",
-                            "This phone supports ARCore but its camera doesn’t provide depth for scanning.");
+                            "Choose PC photo scan to capture images on this phone.");
                     return;
                 }
                 Config config = new Config(session);
-                config.setDepthMode(Config.DepthMode.AUTOMATIC);
+                config.setDepthMode(mode == ScanMode.PHOTO ? Config.DepthMode.DISABLED : Config.DepthMode.AUTOMATIC);
                 config.setFocusMode(Config.FocusMode.AUTO);
-                config.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED);
+                config.setPlaneFindingMode(mode == ScanMode.OBJECT ? Config.PlaneFindingMode.HORIZONTAL
+                        : Config.PlaneFindingMode.DISABLED);
                 session.configure(config);
+                if (mode.savesPhotos()) {
+                    try {
+                        draft = PhotoDraft.create(this);
+                    } catch (IOException error) {
+                        if (mode == ScanMode.PHOTO) throw error;
+                        toast("Camera photos could not be saved. You can still build a model on the phone.");
+                    }
+                }
                 if (foreground) session.resume();
-                showCapture(session, pendingMode);
+                showCapture(session, mode, draft);
                 opened = true;
             } finally {
-                if (!opened) session.close();
+                if (!opened) {
+                    if (draft != null) draft.discard();
+                    session.close();
+                }
             }
+        } catch (IOException error) {
+            message("Could not save camera photos", "Check the available storage on the phone and try again.");
         } catch (UnavailableException | CameraNotAvailableException | RuntimeException error) {
             installRequested = false;
             Log.w("Contour", "Unable to start ARCore", error);
@@ -344,7 +386,33 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void showCapture(Session session, ScanMode mode) {
+    private void preferPhotoResolution(Session session, ScanMode mode) {
+        CameraConfig initial = session.getCameraConfig();
+        CameraConfig best = initial;
+        CameraConfigFilter filter = new CameraConfigFilter(session)
+                .setTargetFps(EnumSet.of(CameraConfig.TargetFps.TARGET_FPS_30));
+        for (CameraConfig config : session.getSupportedCameraConfigs(filter)) {
+            if (!config.getCameraId().equals(initial.getCameraId())) continue;
+            if (mode == ScanMode.OBJECT && config.getDepthSensorUsage() != initial.getDepthSensorUsage()) continue;
+            if (photoPixels(config) > photoPixels(best)) best = config;
+        }
+        if (best == initial) return;
+        try {
+            session.setCameraConfig(best);
+            if (mode == ScanMode.OBJECT && !session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                session.setCameraConfig(initial);
+            }
+        } catch (IllegalArgumentException error) {
+            Log.w("Contour", "Keeping the default camera configuration", error);
+            session.setCameraConfig(initial);
+        }
+    }
+
+    private static long photoPixels(CameraConfig config) {
+        return (long) config.getImageSize().getWidth() * config.getImageSize().getHeight();
+    }
+
+    private void showCapture(Session session, ScanMode mode, PhotoDraft draft) {
         releaseScene();
         root.removeAllViews();
         arSession = session;
@@ -356,7 +424,7 @@ public final class MainActivity extends Activity {
 
         Reticle guide = new Reticle();
         final CaptureView[] current = new CaptureView[1];
-        current[0] = new CaptureView(this, session, mode, status -> {
+        current[0] = new CaptureView(this, session, mode, objectSize, draft, status -> {
             if (capture == current[0]) updateCapture(status);
         }, marker -> {
             if (capture == current[0]) guide.setMarker(marker);
@@ -373,7 +441,7 @@ public final class MainActivity extends Activity {
         toolbar.setClickable(true);
         toolbar.addView(action("Back", false, this::leaveCapture),
                 new LinearLayout.LayoutParams(dp(66), dp(48)));
-        TextView modeLabel = label(mode.title + " scan", 16, TEXT, true);
+        TextView modeLabel = label(mode == ScanMode.PHOTO ? mode.title : mode.title + " scan", 16, TEXT, true);
         modeLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         toolbar.addView(modeLabel, new LinearLayout.LayoutParams(0, -1, 1));
         FrameLayout.LayoutParams top = new FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP);
@@ -399,12 +467,13 @@ public final class MainActivity extends Activity {
             guide.setTracking(enabled);
             current[0].setSubjectTracking(enabled);
         });
-        add(panel, subjectTracking, 4, 48);
+        if (mode != ScanMode.PHOTO) add(panel, subjectTracking, 4, 48);
         captureButton = action("Start scan", true, () -> {
             if (!startedCapture) {
                 startedCapture = true;
                 capture.begin();
-                captureButton.setText(R.string.finish_scan);
+                if (mode == ScanMode.PHOTO) captureButton.setText(R.string.review_send);
+                else captureButton.setText(R.string.finish_scan);
                 setEnabled(captureButton, false);
             } else {
                 finishCapture();
@@ -422,9 +491,16 @@ public final class MainActivity extends Activity {
         statusTitle.setText(status.title());
         statusHint.setText(status.hint());
         statusCount.setVisibility(startedCapture ? View.VISIBLE : View.GONE);
-        statusCount.setText(String.format(Locale.getDefault(), "%,d surface samples  ·  %,d viewpoints",
-                status.samples(), status.frames()));
-        if (startedCapture) setEnabled(captureButton, status.samples() >= 40);
+        String points = String.format(Locale.getDefault(), "%,d surface samples", status.samples());
+        String photos = String.format(Locale.getDefault(), "%,d photos", status.photos());
+        statusCount.setText(switch (captureMode) {
+            case PHOTO -> photos;
+            case OBJECT -> points + "  ·  " + (status.photoError() ? "Photo saving stopped" : photos);
+            case SPACE -> points + "  ·  " + status.frames() + " viewpoints";
+        });
+        if (startedCapture) {
+            setEnabled(captureButton, status.photos() >= PcClient.MIN_PHOTOS || status.samples() >= 40);
+        }
     }
 
     private void finishCapture() {
@@ -432,17 +508,34 @@ public final class MainActivity extends Activity {
         processing = true;
         setEnabled(captureButton, false);
         subjectTracking.setEnabled(false);
-        statusTitle.setText(R.string.building_model);
-        statusHint.setText(R.string.combining_surfaces);
+        if (captureMode == ScanMode.PHOTO) {
+            statusTitle.setText(R.string.saving_camera_photos);
+            statusHint.setText("");
+        } else {
+            statusTitle.setText(R.string.building_model);
+            statusHint.setText(R.string.combining_surfaces);
+        }
         CaptureView origin = capture;
+        ScanMode mode = captureMode;
         String name = captureMode.title + " scan";
-        capture.take(data -> {
+        capture.take(scan -> {
             if (capture != origin || isDestroyed()) return;
+            if (mode == ScanMode.PHOTO) {
+                showHome();
+                reviewCameraPhotos(scan.draft());
+                return;
+            }
             work.execute(() -> {
+                SparseFusion data = scan.fusion();
                 MeshData mesh = data == null ? null : data.mesh();
                 if (mesh == null || mesh.vertices() == 0) {
                     runOnUiThread(() -> {
                         if (capture != origin || isDestroyed()) return;
+                        if (scan.draft() != null && scan.draft().photos().size() >= PcClient.MIN_PHOTOS) {
+                            showHome();
+                            reviewCameraPhotos(scan.draft());
+                            return;
+                        }
                         processing = false;
                         subjectTracking.setEnabled(true);
                         statusTitle.setText(R.string.more_depth_needed);
@@ -454,13 +547,17 @@ public final class MainActivity extends Activity {
                 ScanStore.Entry entry = null;
                 try {
                     entry = store.save(name, mesh);
+                    if (scan.draft() != null && !scan.draft().photos().isEmpty()) {
+                        getSharedPreferences("scan-photos", MODE_PRIVATE).edit()
+                                .putString(entry.id(), scan.draft().id()).apply();
+                    }
                 } catch (IOException error) {
                     Log.e("Contour", "Saving scan failed", error);
                 }
                 ScanStore.Entry saved = entry;
                 runOnUiThread(() -> {
                     if (capture != origin || isDestroyed()) return;
-                    showReview(mesh, name, saved, false);
+                    showReview(mesh, name, saved, false, scan.draft());
                     if (saved == null) toast("Couldn’t save to the library. You can still export this model.");
                 });
             });
@@ -473,10 +570,16 @@ public final class MainActivity extends Activity {
             return;
         }
         if (startedCapture) {
-            new AlertDialog.Builder(this).setTitle("Discard this scan?")
-                    .setMessage("Captured surfaces from this session will be lost.")
+            AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Leave this scan?")
                     .setNegativeButton("Keep scanning", null)
-                    .setPositiveButton("Discard", (dialog, button) -> showHome()).show();
+                    .setPositiveButton("Discard", (ignored, button) -> {
+                        discardCapturePhotos = true;
+                        showHome();
+                    });
+            if (captureMode.savesPhotos()) {
+                dialog.setNeutralButton("Keep photos", (ignored, button) -> showHome());
+            }
+            dialog.show();
         } else showHome();
     }
 
@@ -504,6 +607,12 @@ public final class MainActivity extends Activity {
     }
 
     private void showReview(MeshData mesh, String name, ScanStore.Entry entry, boolean isSample) {
+        String id = entry == null ? null : getSharedPreferences("scan-photos", MODE_PRIVATE)
+                .getString(entry.id(), null);
+        showReview(mesh, name, entry, isSample, PhotoDraft.find(this, id));
+    }
+
+    private void showReview(MeshData mesh, String name, ScanStore.Entry entry, boolean isSample, PhotoDraft draft) {
         releaseScene();
         root.removeAllViews();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -550,6 +659,15 @@ public final class MainActivity extends Activity {
         add(details, label(spans, 13, MUTED, false), 4, -2);
         add(page, details, 10, -2);
         add(page, action("Export model", true, this::chooseFormat), 10, 52);
+        if (draft != null && !draft.photos().isEmpty()) {
+            add(page, action("Send captured photos to PC", false, () -> reviewCameraPhotos(draft)), 7, 48);
+        }
+    }
+
+    private void reviewCameraPhotos(PhotoDraft draft) {
+        Intent intent = new Intent(this, CompanionActivity.class);
+        if (draft != null) intent.putExtra(CompanionActivity.EXTRA_CAMERA_DRAFT, draft.id());
+        startActivity(intent);
     }
 
     private void confirmDelete() {
@@ -631,6 +749,8 @@ public final class MainActivity extends Activity {
 
     private void releaseScene() {
         pauseSurface();
+        if (capture != null) capture.closePhotos(discardCapturePhotos);
+        discardCapturePhotos = false;
         if (surface != null) {
             root.removeView(surface);
             surface = null;
