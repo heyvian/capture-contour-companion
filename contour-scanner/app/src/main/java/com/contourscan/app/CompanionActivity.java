@@ -261,7 +261,9 @@ public final class CompanionActivity extends Activity {
             if (network != null) for (PcClient.Pc pc : current) {
                 if (!seen.containsKey(pc.id())) continue;
                 try {
-                    jobs.put(pc, PcClient.jobs(pc, network));
+                    var results = PcClient.jobs(pc, network);
+                    jobs.put(pc, results);
+                    store.rememberCompleted(pc, results);
                 } catch (IOException ignored) {
                 }
             }

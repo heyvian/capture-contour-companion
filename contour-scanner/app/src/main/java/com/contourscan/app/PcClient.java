@@ -24,6 +24,8 @@ import java.security.KeyStore;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -71,11 +73,17 @@ final class PcClient {
         }
     }
 
-    record Result(String id, int photos, String state, String message, String kind, String mode, String quality) {
+    record Result(String id, int photos, String state, String message, String kind, String mode, String quality,
+                  long created) {
         static Result parse(JSONObject data) throws JSONException {
+            long time = 0;
+            try {
+                time = Instant.parse(data.optString("created")).toEpochMilli();
+            } catch (DateTimeParseException | ArithmeticException ignored) {
+            }
             return new Result(data.getString("id"), data.getInt("photos"), data.getString("status"),
                     data.optString("message"), data.optString("resultKind"), data.optString("mode"),
-                    data.optString("quality"));
+                    data.optString("quality"), time);
         }
     }
 
@@ -116,6 +124,10 @@ final class PcClient {
             routeAvailable = available;
             lastRouteCheck = System.nanoTime() - 250_000_000L;
             check();
+        }
+
+        void clearRouteCheck() {
+            routeAvailable = null;
         }
 
         boolean stopped() {
@@ -250,11 +262,15 @@ final class PcClient {
     }
 
     static void download(Pc pc, Network network, String id, OutputStream out) throws IOException {
-        HttpsURLConnection request = open(pc, network, "/api/v1/jobs/" + checkedID(id) + "/result", 120_000, null);
+        download(pc, network, id, out, null);
+    }
+
+    static void download(Pc pc, Network network, String id, OutputStream out, Cancel cancel) throws IOException {
+        HttpsURLConnection request = open(pc, network, "/api/v1/jobs/" + checkedID(id) + "/result", 120_000, cancel);
         try {
             requireSuccess(request);
             try (InputStream input = request.getInputStream()) {
-                copy(input, out, MAX_RESULT, null);
+                copy(input, out, MAX_RESULT, cancel);
             }
         } finally {
             request.disconnect();

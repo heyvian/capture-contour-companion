@@ -20,11 +20,11 @@ final class MeshExport {
         }
     }
 
-    static void write(OutputStream target, MeshData mesh, Format format) throws IOException {
+    static void write(OutputStream target, MeshData mesh, Format format, boolean metric) throws IOException {
         if (mesh.vertices() == 0) throw new IOException("The scan is empty");
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(target));
         if (format == Format.GLB) writeGlb(out, mesh);
-        else writePly(out, mesh);
+        else writePly(out, mesh, metric);
         out.flush();
     }
 
@@ -83,8 +83,9 @@ final class MeshExport {
         for (int index : mesh.triangles) littleInt(out, index);
     }
 
-    private static void writePly(DataOutputStream out, MeshData mesh) throws IOException {
-        String header = "ply\nformat binary_little_endian 1.0\ncomment Coordinates in meters\n"
+    private static void writePly(DataOutputStream out, MeshData mesh, boolean metric) throws IOException {
+        String header = "ply\nformat binary_little_endian 1.0\n"
+                + (metric ? "comment Coordinates in meters\n" : "comment Coordinates in reconstruction units\n")
                 + "element vertex " + mesh.vertices() + "\n"
                 + "property float x\nproperty float y\nproperty float z\n"
                 + "property uchar red\nproperty uchar green\nproperty uchar blue\n"

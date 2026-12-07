@@ -15,10 +15,11 @@ import java.util.UUID;
 
 final class ScanStore {
     private static final int MAGIC = 0x43544f31;
+    private static final int PC_MAGIC = 0x43544f32;
     private static final String SUFFIX = ".contour";
     private final File directory;
 
-    record Entry(String id, String name, long time, int vertices, int faces) {}
+    record Entry(String id, String name, long time, int vertices, int faces, boolean pcScan) {}
 
     ScanStore(File filesDir) {
         directory = new File(filesDir, "scans");
@@ -42,16 +43,24 @@ final class ScanStore {
     }
 
     Entry save(String name, MeshData mesh) throws IOException {
+        return save(new Entry(UUID.randomUUID().toString(), name, System.currentTimeMillis(),
+                mesh.vertices(), mesh.faces(), false), mesh);
+    }
+
+    Entry savePcScan(RemoteStore.Completed scan, MeshData mesh) throws IOException {
+        long time = scan.created() > 0 ? scan.created() : System.currentTimeMillis();
+        return save(new Entry(scan.localId(), scan.name(), time, mesh.vertices(), mesh.faces(), true), mesh);
+    }
+
+    private Entry save(Entry entry, MeshData mesh) throws IOException {
         if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("Could not create scan library");
         }
-        Entry entry = new Entry(UUID.randomUUID().toString(), name,
-                System.currentTimeMillis(), mesh.vertices(), mesh.faces());
         File temporary = File.createTempFile("scan-", ".part", directory);
         try {
             try (FileOutputStream stream = new FileOutputStream(temporary);
                  DataOutputStream out = new DataOutputStream(new BufferedOutputStream(stream))) {
-                out.writeInt(MAGIC);
+                out.writeInt(entry.pcScan() ? PC_MAGIC : MAGIC);
                 out.writeUTF(entry.name());
                 out.writeLong(entry.time());
                 out.writeInt(entry.vertices());
@@ -109,7 +118,8 @@ final class ScanStore {
     }
 
     private static Entry readHeader(DataInputStream in, String id) throws IOException {
-        if (in.readInt() != MAGIC) throw new IOException("Invalid scan file");
+        int magic = in.readInt();
+        if (magic != MAGIC && magic != PC_MAGIC) throw new IOException("Invalid scan file");
         String name = in.readUTF();
         long time = in.readLong();
         int vertices = in.readInt();
@@ -118,6 +128,6 @@ final class ScanStore {
                 || faces < 0 || faces > SparseFusion.MAX_FACES) {
             throw new IOException("Invalid scan dimensions");
         }
-        return new Entry(id, name, time, vertices, faces);
+        return new Entry(id, name, time, vertices, faces, magic == PC_MAGIC);
     }
 }

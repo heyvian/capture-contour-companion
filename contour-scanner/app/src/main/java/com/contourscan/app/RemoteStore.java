@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.net.Uri;
 import android.util.AtomicFile;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -29,6 +30,17 @@ final class RemoteStore {
     private final Context context;
     private final File directory;
     private final SharedPreferences prefs;
+
+    record Completed(PcClient.Pc pc, String job, int photos, long created) {
+        String localId() {
+            return UUID.nameUUIDFromBytes(("contour-pc/" + pc.id() + "/" + job)
+                    .getBytes(StandardCharsets.UTF_8)).toString();
+        }
+
+        String name() {
+            return pc.name() + " photo scan";
+        }
+    }
 
     record Transfer(String id, int schedule, long created, int photos, String target, String quality,
                     boolean split, boolean wifi, String state, String detail) {
@@ -88,7 +100,45 @@ final class RemoteStore {
 
     void forget(String id) {
         synchronized (LOCK) {
-            prefs.edit().remove("pc." + id).apply();
+            prefs.edit().remove("pc." + id).remove("results." + id).apply();
+        }
+    }
+
+    void rememberCompleted(PcClient.Pc pc, List<PcClient.Result> results) {
+        synchronized (LOCK) {
+            JSONArray completed = new JSONArray();
+            try {
+                String paired = prefs.getString("pc." + pc.id(), null);
+                if (paired == null || !pc.equals(PcClient.Pc.parse(new JSONObject(paired)))) return;
+                for (PcClient.Result result : results) {
+                    if (!result.state().equals("done")) continue;
+                    completed.put(new JSONObject().put("job", result.id()).put("photos", result.photos())
+                            .put("created", result.created()));
+                }
+                String key = "results." + pc.id();
+                String value = completed.toString();
+                if (!value.equals(prefs.getString(key, ""))) prefs.edit().putString(key, value).apply();
+            } catch (JSONException ignored) {
+            }
+        }
+    }
+
+    List<Completed> completed() {
+        synchronized (LOCK) {
+            List<Completed> scans = new ArrayList<>();
+            for (PcClient.Pc pc : pcs()) {
+                try {
+                    JSONArray items = new JSONArray(prefs.getString("results." + pc.id(), "[]"));
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject item = items.getJSONObject(i);
+                        scans.add(new Completed(pc, item.getString("job"), item.getInt("photos"),
+                                item.optLong("created")));
+                    }
+                } catch (JSONException ignored) {
+                }
+            }
+            scans.sort(Comparator.comparingLong(Completed::created).reversed());
+            return scans;
         }
     }
 

@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-var appVersion = "0.2.6"
+var appVersion = "0.2.7"
 
 const updateRepo = "https://github.com/heyvian/capture-contour-companion/releases/"
 const updateChannel = "https://raw.githubusercontent.com/heyvian/capture-contour-companion/app-updates/"

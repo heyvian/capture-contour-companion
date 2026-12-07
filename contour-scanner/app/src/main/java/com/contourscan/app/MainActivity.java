@@ -18,6 +18,8 @@ import android.net.Uri;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -42,12 +44,16 @@ import com.google.ar.core.Config;
 import com.google.ar.core.Session;
 import com.google.ar.core.exceptions.CameraNotAvailableException;
 import com.google.ar.core.exceptions.UnavailableException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -66,11 +72,19 @@ public final class MainActivity extends Activity {
     private static final int SAVE_DOCUMENT = 82;
 
     private final ExecutorService work = Executors.newSingleThreadExecutor();
+    private final ExecutorService pcLookup = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable pollPcScans = this::refreshPcScans;
     private final MeshData sample = SampleModel.create();
     private FrameLayout root;
     private AppUpdates appUpdates;
     private TextView updateAction;
     private ScanStore store;
+    private RemoteStore remote;
+    private LinearLayout scanLibrary;
+    private List<RemoteStore.Completed> completed = List.of();
+    private boolean checkingPcScans;
+    private PcClient.Cancel pcDownload;
     private GLSurfaceView surface;
     private Session arSession;
     private CaptureView capture;
@@ -104,6 +118,7 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
         store = new ScanStore(getFilesDir());
+        remote = new RemoteStore(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -145,6 +160,11 @@ public final class MainActivity extends Activity {
             }
         }
         startSurface();
+        if (atLibrary()) {
+            completed = remote.completed();
+            renderScans();
+        }
+        refreshPcScans();
         if (capture == null && reviewMesh == null) appUpdates.atHome();
         if (installRequested && pendingMode != null) installAndOpen();
         if (getIntent().getBooleanExtra(EXTRA_START_PC_SCAN, false)) {
@@ -155,6 +175,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         foreground = false;
+        ui.removeCallbacks(pollPcScans);
         pauseSurface();
         if (arActive) {
             arSession.pause();
@@ -166,6 +187,8 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if (appUpdates != null) appUpdates.close();
         releaseScene();
+        if (pcDownload != null) pcDownload.stop();
+        pcLookup.shutdownNow();
         work.shutdown();
         super.onDestroy();
     }
@@ -247,24 +270,79 @@ public final class MainActivity extends Activity {
         startSurface();
 
         add(page, label("Your scans", 21, TEXT, true), 24, -2);
+        scanLibrary = column();
+        page.addView(scanLibrary);
+        completed = remote.completed();
+        renderScans();
+        refreshPcScans();
+    }
+
+    private void renderScans() {
+        scanLibrary.removeAllViews();
         List<ScanStore.Entry> entries = store.entries();
-        if (entries.isEmpty()) {
+        if (entries.isEmpty() && completed.isEmpty()) {
             TextView empty = label("Saved scans will appear here.", 14, MUTED, false);
             empty.setPadding(dp(14), dp(13), dp(14), dp(13));
             empty.setBackground(shape(PANEL, 12, BORDER));
-            add(page, empty, 9, -2);
+            add(scanLibrary, empty, 9, -2);
         }
+        var savedIds = new HashSet<String>();
         for (ScanStore.Entry entry : entries) {
-            LinearLayout card = column();
-            card.setPadding(dp(14), dp(11), dp(14), dp(11));
-            card.setBackground(ripple(PANEL, 12, BORDER));
-            card.setOnClickListener(view -> openEntry(entry.id()));
-            card.addView(label(entry.name(), 16, TEXT, true));
+            savedIds.add(entry.id());
             String date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
                     .format(new Date(entry.time()));
-            add(card, label(date, 13, MUTED, false), 3, -2);
-            add(page, card, 9, -2);
+            addScanCard(entry.name(), date, () -> openEntry(entry.id()));
         }
+        for (RemoteStore.Completed scan : completed) {
+            if (savedIds.contains(scan.localId())) continue;
+            String date = scan.created() > 0 ? " · " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                    .format(new Date(scan.created())) : "";
+            addScanCard(scan.name(), scan.photos() + " photos" + date + " · Download to view", () -> openPcScan(scan));
+        }
+    }
+
+    private void addScanCard(String title, String subtitle, Runnable open) {
+        LinearLayout card = column();
+        card.setPadding(dp(14), dp(11), dp(14), dp(11));
+        card.setBackground(ripple(PANEL, 12, BORDER));
+        makeButton(card, open);
+        card.addView(label(title, 16, TEXT, true));
+        add(card, label(subtitle, 13, MUTED, false), 3, -2);
+        add(scanLibrary, card, 9, -2);
+    }
+
+    private boolean atLibrary() {
+        return foreground && scanLibrary != null && scanLibrary.isAttachedToWindow();
+    }
+
+    private void refreshPcScans() {
+        ui.removeCallbacks(pollPcScans);
+        if (!atLibrary()) return;
+        List<PcClient.Pc> paired = remote.pcs();
+        // Keep refreshing while Home is open so a PC scan can appear when it finishes.
+        if (paired.isEmpty()) return;
+        ui.postDelayed(pollPcScans, 7000);
+        if (checkingPcScans) return;
+        checkingPcScans = true;
+        pcLookup.execute(() -> {
+            var network = PcRouting.network(this, remote.wifiOnly(), null);
+            if (network != null) for (PcClient.Pc pc : paired) {
+                if (Thread.currentThread().isInterrupted()) break;
+                try {
+                    remote.rememberCompleted(pc, PcClient.jobs(pc, network));
+                } catch (IOException ignored) {
+                    // Previously discovered results stay in the library while a PC is away.
+                }
+            }
+            List<RemoteStore.Completed> found = remote.completed();
+            ui.post(() -> {
+                checkingPcScans = false;
+                if (atLibrary() && !isDestroyed() && !completed.equals(found)) {
+                    completed = found;
+                    renderScans();
+                }
+            });
+        });
     }
 
     private void showHelp() {
@@ -686,6 +764,65 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void openPcScan(RemoteStore.Completed scan) {
+        if (loadingEntry || pcDownload != null || !atLibrary()) return;
+        boolean wifiOnly = remote.wifiOnly();
+        var network = PcRouting.network(this, wifiOnly, null);
+        if (network == null) {
+            toast(wifiOnly ? "Connect to Wi-Fi to open this PC scan." : "Connect to a network to open this PC scan.");
+            return;
+        }
+        PcClient.Cancel cancel = new PcClient.Cancel();
+        pcDownload = cancel;
+        AlertDialog progress = new AlertDialog.Builder(this).setTitle("Opening PC scan")
+                .setMessage("Downloading the model from " + scan.pc().name() + "…")
+                .setNegativeButton("Cancel", (dialog, button) -> cancel.stop())
+                .setOnCancelListener(dialog -> cancel.stop()).show();
+        work.execute(() -> {
+            File temporary = null;
+            try {
+                if (wifiOnly) cancel.requireRoute(() -> network.equals(PcRouting.network(this, true, null)));
+                temporary = File.createTempFile("pc-model-", ".ply", getCacheDir());
+                try (FileOutputStream out = new FileOutputStream(temporary)) {
+                    PcClient.download(scan.pc(), network, scan.job(), out, cancel);
+                }
+                cancel.clearRouteCheck();
+                ui.post(() -> {
+                    if (progress.isShowing()) progress.setMessage("Preparing the model for the viewer…");
+                });
+                PlyImport.Result model;
+                try (FileInputStream input = new FileInputStream(temporary)) {
+                    model = PlyImport.read(input, cancel);
+                }
+                cancel.check();
+                ScanStore.Entry entry = store.savePcScan(scan, model.mesh());
+                ui.post(() -> {
+                    pcDownload = null;
+                    progress.dismiss();
+                    if (isDestroyed() || !atLibrary()) return;
+                    if (cancel.stopped()) {
+                        renderScans();
+                        return;
+                    }
+                    showReview(model.mesh(), entry.name(), entry, false);
+                    if (model.reduced()) toast("Point cloud preview saved. Get the full PLY from PC processing.");
+                });
+            } catch (IOException error) {
+                ui.post(() -> {
+                    pcDownload = null;
+                    progress.dismiss();
+                    if (isDestroyed() || !atLibrary() || cancel.stopped()) return;
+                    String detail = error instanceof java.net.SocketTimeoutException
+                            ? scan.pc().name() + " did not respond. Check that Companion is open and try again."
+                            : error.getMessage();
+                    message("Couldn’t open the PC scan", detail);
+                });
+            } finally {
+                if (temporary != null) temporary.delete();
+            }
+        });
+    }
+
     private void showReview(MeshData mesh, String name, ScanStore.Entry entry, boolean isSample) {
         String id = entry == null ? null : getSharedPreferences("scan-photos", MODE_PRIVATE)
                 .getString(entry.id(), null);
@@ -735,8 +872,8 @@ public final class MainActivity extends Activity {
                 : String.format(Locale.getDefault(), "Mesh  ·  %,d triangles", mesh.faces());
         details.addView(label(topology, 15, TEXT, true));
         if (draft != null) add(details, label("On-device depth preview", 13, MUTED, false), 4, -2);
-        String spans = String.format(Locale.getDefault(), "Bounds  %.2f × %.2f × %.2f m",
-                mesh.extent(0), mesh.extent(1), mesh.extent(2));
+        String spans = String.format(Locale.getDefault(), "Bounds  %.2f × %.2f × %.2f%s",
+                mesh.extent(0), mesh.extent(1), mesh.extent(2), entry != null && entry.pcScan() ? "" : " m");
         add(details, label(spans, 13, MUTED, false), 4, -2);
         add(page, details, 10, -2);
         boolean canSend = draft != null && draft.photos().size() >= PcClient.MIN_PHOTOS;
@@ -754,7 +891,8 @@ public final class MainActivity extends Activity {
         ScanStore.Entry selected = reviewEntry;
         if (selected == null) return;
         new AlertDialog.Builder(this).setTitle("Delete this scan?")
-                .setMessage("This removes the scan from your library.")
+                .setMessage(selected.pcScan() ? "This removes the copy on your phone. You can download it again from the PC."
+                        : "This removes the scan from your library.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Delete", (dialog, button) -> {
                     if (store.delete(selected.id())) showHome();
@@ -794,7 +932,8 @@ public final class MainActivity extends Activity {
         pendingExport = null;
         if (result != RESULT_OK || data == null || data.getData() == null || format == null) return;
         MeshData mesh = reviewMesh;
-        String restoredId = reviewEntry != null ? reviewEntry.id() : openingEntryId;
+        ScanStore.Entry current = reviewEntry;
+        String restoredId = current != null ? current.id() : openingEntryId;
         Uri target = data.getData();
         if (mesh == null && restoredId == null) {
             toast("Open the scan and try exporting again.");
@@ -803,7 +942,8 @@ public final class MainActivity extends Activity {
         work.execute(() -> {
             try (OutputStream stream = getContentResolver().openOutputStream(target, "wt")) {
                 if (stream == null) throw new IOException("The file could not be opened");
-                MeshExport.write(stream, mesh == null ? store.load(restoredId) : mesh, format);
+                ScanStore.Entry entry = current == null && restoredId != null ? store.entry(restoredId) : current;
+                MeshExport.write(stream, mesh == null ? store.load(restoredId) : mesh, format, entry == null || !entry.pcScan());
             } catch (IOException | SecurityException error) {
                 Log.w("Contour", "Export failed", error);
                 runOnUiThread(() -> toast("Couldn’t write the export."));

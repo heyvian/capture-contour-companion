@@ -22,6 +22,8 @@ Object scans also collect JPEGs while fusing depth. Tap **Send captured photos t
 
 Open **PC processing** to resume existing queued uploads when a permitted route is available. Use **Retry now** on a waiting transfer to make another connection attempt. Wi-Fi-only transfers check the route used by the active VPN when one is connected.
 
+Completed jobs from a paired PC appear under **Your scans** on the home screen. Tap a PC scan to download it into the 3D viewer. The downloaded copy stays in the library for offline viewing and export. Very large models open as point-cloud previews. **PC processing → PC jobs** still offers the original PLY. PC reconstruction coordinates have an arbitrary scale unless a scale reference was provided.
+
 On-device capture, reconstruction and local storage take place on the phone. An export goes to the document provider you select. Transparent, reflective, thin and low-texture geometry can produce holes or distortions. This version uses vertex colors. Side-by-side tests on a physical phone are still needed to establish capture time, metric accuracy and coverage against Polycam.
 
 For optional PC processing, generate an Android pairing invitation in Companion, then open **PC processing → Pair a PC → Scan QR code**. Contour has a built-in QR scanner. You can also paste the code. Choose the PC's Tailscale address before creating the invitation if you plan to connect over Tailscale from another network.
