@@ -8,6 +8,9 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Random;
 
 final class SampleModel {
@@ -18,28 +21,48 @@ final class SampleModel {
 
     static Sample load(Context context) {
         AtomicFile saved = new AtomicFile(new File(context.getFilesDir(), CUSTOM_ASSET));
+        try (InputStream in = context.getAssets().open(CUSTOM_ASSET)) {
+            MeshData mesh = PlyImport.read(in, null).mesh();
+            if (!matchesPackagedSample(context, saved)) saveCustom(context, saved);
+            return custom(mesh);
+        } catch (FileNotFoundException absent) {
+            // A standard update can reuse a sample installed by an earlier build.
+        } catch (IOException error) {
+            Log.w("Contour", "Could not read the packaged sample", error);
+        }
+
         try (InputStream in = saved.openRead()) {
             return custom(PlyImport.read(in, null).mesh());
         } catch (FileNotFoundException absent) {
-            // A fresh installation can carry a private sample asset.
+            // A fresh standard installation uses the procedural sample.
         } catch (IOException error) {
             Log.w("Contour", "Could not read the saved sample", error);
-        }
-
-        try (InputStream in = context.getAssets().open(CUSTOM_ASSET)) {
-            MeshData mesh = PlyImport.read(in, null).mesh();
-            saveCustom(context, saved);
-            return custom(mesh);
-        } catch (FileNotFoundException absent) {
-            // The standard release uses the bundled procedural sample.
-        } catch (IOException error) {
-            Log.w("Contour", "Could not read the packaged sample", error);
         }
         return new Sample(create(), "Field sample", true);
     }
 
     private static Sample custom(MeshData mesh) {
-        return new Sample(mesh, "Pelvis scan sample", false);
+        return new Sample(mesh, "3D scan sample", false);
+    }
+
+    private static boolean matchesPackagedSample(Context context, AtomicFile saved) {
+        try (InputStream local = saved.openRead(); InputStream packaged = context.getAssets().open(CUSTOM_ASSET)) {
+            return Arrays.equals(digest(local), digest(packaged));
+        } catch (IOException | NoSuchAlgorithmException error) {
+            return false;
+        }
+    }
+
+    private static byte[] digest(InputStream input) throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+        for (int read; (read = input.read(buffer)) != -1;) {
+            total += read;
+            if (total > MAX_CUSTOM_BYTES) throw new IOException("Sample exceeds the size limit");
+            digest.update(buffer, 0, read);
+        }
+        return digest.digest();
     }
 
     private static void saveCustom(Context context, AtomicFile saved) {
