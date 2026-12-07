@@ -1,0 +1,10 @@
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="scans" />
+        <exclude domain="sharedpref" path="companion.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="scans" />
+        <exclude domain="sharedpref" path="companion.xml" />
+    </device-transfer>
+</data-extraction-rules>

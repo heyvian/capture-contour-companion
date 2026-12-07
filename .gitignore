@@ -1,0 +1,9 @@
+/dist/
+**/dist/
+**/build/
+**/.gradle/
+**/local.properties
+**/.idea/
+*.jks
+*.keystore
+*.pem

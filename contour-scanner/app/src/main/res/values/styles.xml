@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Contour Scanner</string>
+    <string name="updates">Updates</string>
+    <string name="update_available">Update available</string>
+    <string name="finish_scan">Finish</string>
+    <string name="building_model">Building your model</string>
+    <string name="combining_surfaces">Combining captured surfaces on this device.</string>
+    <string name="more_depth_needed">More depth needed</string>
+    <string name="capture_more_detail">Move around the subject to capture more surface detail.</string>
+    <string name="subject_tracking">Subject tracking</string>
+    <string name="choose_scan_subject">Choose subject in camera view</string>
+
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101513</item>
+        <item name="android:colorAccent">#C7F990</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#101513</item>
+        <item name="android:navigationBarColor">#101513</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

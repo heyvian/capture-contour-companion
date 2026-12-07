@@ -1,0 +1,806 @@
+package com.contourscan.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
+import android.opengl.GLSurfaceView;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+import com.google.ar.core.ArCoreApk;
+import com.google.ar.core.Config;
+import com.google.ar.core.Session;
+import com.google.ar.core.exceptions.CameraNotAvailableException;
+import com.google.ar.core.exceptions.UnavailableException;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.text.DateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Activity {
+    private static final int BG = Color.rgb(16, 21, 19);
+    private static final int PANEL = Color.rgb(27, 37, 32);
+    private static final int BORDER = Color.rgb(53, 70, 61);
+    private static final int TEXT = Color.rgb(237, 246, 239);
+    private static final int MUTED = Color.rgb(173, 190, 178);
+    private static final int ACCENT = Color.rgb(199, 249, 144);
+    private static final int INK = Color.rgb(22, 36, 15);
+    private static final int CAMERA_PERMISSION = 81;
+    private static final int SAVE_DOCUMENT = 82;
+
+    private final ExecutorService work = Executors.newSingleThreadExecutor();
+    private final MeshData sample = SampleModel.create();
+    private FrameLayout root;
+    private AppUpdates appUpdates;
+    private TextView updateAction;
+    private ScanStore store;
+    private GLSurfaceView surface;
+    private Session arSession;
+    private CaptureView capture;
+    private ScanMode pendingMode;
+    private ScanMode captureMode;
+    private String reviewName;
+    private MeshData reviewMesh;
+    private ScanStore.Entry reviewEntry;
+    private String openingEntryId;
+    private MeshExport.Format pendingExport;
+    private boolean reviewSample;
+    private boolean foreground;
+    private boolean surfaceActive;
+    private boolean arActive;
+    private boolean installRequested;
+    private boolean checkingDevice;
+    private boolean startedCapture;
+    private boolean processing;
+    private boolean loadingEntry;
+    private TextView statusTitle;
+    private TextView statusHint;
+    private TextView statusCount;
+    private TextView captureButton;
+    private Switch subjectTracking;
+
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
+        store = new ScanStore(getFilesDir());
+        root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        else root.setOnApplyWindowInsetsListener(null);
+        setContentView(root);
+        appUpdates = new AppUpdates(this, available -> {
+            if (updateAction != null) updateAction.setText(available ? R.string.update_available : R.string.updates);
+        });
+        showHome();
+        if (saved == null) return;
+        String export = saved.getString("export");
+        if (export != null) pendingExport = MeshExport.Format.valueOf(export);
+        String id = saved.getString("entry");
+        if (saved.getBoolean("sample")) showReview(sample, "Field sample", null, true);
+        else if (id != null) openEntry(id);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        if (arSession != null) {
+            try {
+                arSession.resume();
+                arActive = true;
+            } catch (CameraNotAvailableException error) {
+                showHome();
+                message("Camera unavailable", "Close other apps using the camera, then start a new scan.");
+                return;
+            }
+        }
+        startSurface();
+        if (capture == null && reviewMesh == null) appUpdates.atHome();
+        if (installRequested && pendingMode != null) installAndOpen();
+    }
+
+    @Override protected void onPause() {
+        foreground = false;
+        pauseSurface();
+        if (arActive) {
+            arSession.pause();
+            arActive = false;
+        }
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (appUpdates != null) appUpdates.close();
+        releaseScene();
+        work.shutdown();
+        super.onDestroy();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (reviewEntry != null) out.putString("entry", reviewEntry.id());
+        else if (openingEntryId != null) out.putString("entry", openingEntryId);
+        out.putBoolean("sample", reviewSample);
+        if (pendingExport != null) out.putString("export", pendingExport.name());
+    }
+
+    @Override public void onBackPressed() {
+        if (capture != null) {
+            leaveCapture();
+        } else if (reviewMesh != null) {
+            showHome();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    private void showHome() {
+        releaseScene();
+        root.removeAllViews();
+        reviewMesh = null;
+        reviewEntry = null;
+        reviewSample = false;
+        reviewName = null;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout page = column();
+        page.setPadding(dp(22), dp(18), dp(22), dp(28));
+        scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
+
+        LinearLayout brandBar = row();
+        TextView brand = label("CONTOUR", 13, ACCENT, true);
+        brand.setLetterSpacing(.18f);
+        brandBar.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView help = action("Help", false, this::showHelp);
+        updateAction = action(getString(R.string.updates), false, appUpdates::show);
+        brandBar.addView(updateAction, new LinearLayout.LayoutParams(dp(118), dp(48)));
+        brandBar.addView(help, new LinearLayout.LayoutParams(dp(72), dp(48)));
+        page.addView(brandBar);
+
+        TextView title = label("3D scanner", 39, TEXT, true);
+        add(page, title, 4, -2);
+        add(page, label("Capture, review and export 3D models on your phone.", 15, MUTED, false), 7, -2);
+        add(page, action("New scan", true, this::chooseMode), 22, 56);
+        add(page, action("PC processing", false,
+                () -> startActivity(new Intent(this, CompanionActivity.class))), 8, 50);
+
+        LinearLayout sampleCard = column();
+        sampleCard.setBackground(shape(PANEL, 18, BORDER));
+        sampleCard.setPadding(dp(1), dp(1), dp(1), dp(1));
+        sampleCard.setClipToOutline(true);
+        FrameLayout stage = new FrameLayout(this);
+        ModelView viewer = new ModelView(this, sample, false);
+        stage.addView(viewer, new FrameLayout.LayoutParams(-1, -1));
+        TextView sampleLink = new TextView(this);
+        sampleLink.setContentDescription("Open the sample 3D model");
+        sampleLink.setOnClickListener(view -> showReview(sample, "Field sample", null, true));
+        stage.addView(sampleLink, new FrameLayout.LayoutParams(-1, -1));
+        sampleCard.addView(stage, new LinearLayout.LayoutParams(-1, dp(185)));
+        LinearLayout sampleBar = row();
+        sampleBar.setPadding(dp(14), 0, dp(5), 0);
+        sampleBar.addView(label("Explore a sample model", 15, TEXT, true),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        sampleBar.addView(action("Open", false, () -> showReview(sample, "Field sample", null, true)),
+                new LinearLayout.LayoutParams(dp(72), dp(48)));
+        sampleCard.addView(sampleBar, new LinearLayout.LayoutParams(-1, dp(55)));
+        add(page, sampleCard, 17, -2);
+        surface = viewer;
+        startSurface();
+
+        add(page, label("Your scans", 21, TEXT, true), 24, -2);
+        List<ScanStore.Entry> entries = store.entries();
+        if (entries.isEmpty()) {
+            TextView empty = label("Saved scans will appear here.", 14, MUTED, false);
+            empty.setPadding(dp(14), dp(13), dp(14), dp(13));
+            empty.setBackground(shape(PANEL, 12, BORDER));
+            add(page, empty, 9, -2);
+        }
+        for (ScanStore.Entry entry : entries) {
+            LinearLayout card = column();
+            card.setPadding(dp(14), dp(11), dp(14), dp(11));
+            card.setBackground(ripple(PANEL, 12, BORDER));
+            card.setOnClickListener(view -> openEntry(entry.id()));
+            card.addView(label(entry.name(), 16, TEXT, true));
+            String date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                    .format(new Date(entry.time()));
+            add(card, label(date, 13, MUTED, false), 3, -2);
+            add(page, card, 9, -2);
+        }
+    }
+
+    private void showHelp() {
+        message("How to scan",
+                "Use a phone that supports ARCore Depth. Move slowly around a still subject in good light. "
+                + "Start about an arm’s length away and include different heights. Tap Finish to build "
+                + "your model, then Export to save it as GLB or PLY.");
+    }
+
+    private void chooseMode() {
+        if (checkingDevice || installRequested) return;
+        String[] options = new String[ScanMode.values().length];
+        for (ScanMode mode : ScanMode.values()) options[mode.ordinal()] = mode.title + "\n" + mode.description;
+        new AlertDialog.Builder(this).setTitle("What are you scanning?")
+                .setItems(options, (dialog, index) -> checkDevice(ScanMode.values()[index]))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void checkDevice(ScanMode mode) {
+        checkingDevice = true;
+        ArCoreApk.getInstance().checkAvailabilityAsync(this, availability -> runOnUiThread(() -> {
+            checkingDevice = false;
+            if (isFinishing() || isDestroyed() || !foreground) return;
+            if (!availability.isSupported()) {
+                if (availability.isUnknown()) {
+                    message("Couldn’t check camera support",
+                            "Check that Google Play Services for AR is available, then try again.");
+                } else {
+                    message("Depth scanning unavailable",
+                            "This device needs ARCore Depth support to scan. You can explore and export the sample model.");
+                }
+                return;
+            }
+            pendingMode = mode;
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                installAndOpen();
+            } else {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA_PERMISSION);
+            }
+        }));
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] result) {
+        super.onRequestPermissionsResult(request, permissions, result);
+        if (request != CAMERA_PERMISSION || pendingMode == null) return;
+        if (result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED) {
+            installAndOpen();
+        } else {
+            pendingMode = null;
+            new AlertDialog.Builder(this).setTitle("Camera access required")
+                    .setMessage("Allow camera access in Settings to capture a scan.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Settings", (dialog, button) -> startActivity(new Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))))
+                    .show();
+        }
+    }
+
+    private void installAndOpen() {
+        try {
+            ArCoreApk.InstallStatus status = ArCoreApk.getInstance().requestInstall(this, !installRequested);
+            if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+                installRequested = true;
+                return;
+            }
+            installRequested = false;
+            Session session = new Session(this);
+            boolean opened = false;
+            try {
+                if (!session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                    message("ARCore Depth unavailable",
+                            "This phone supports ARCore but its camera doesn’t provide depth for scanning.");
+                    return;
+                }
+                Config config = new Config(session);
+                config.setDepthMode(Config.DepthMode.AUTOMATIC);
+                config.setFocusMode(Config.FocusMode.AUTO);
+                config.setPlaneFindingMode(Config.PlaneFindingMode.DISABLED);
+                session.configure(config);
+                if (foreground) session.resume();
+                showCapture(session, pendingMode);
+                opened = true;
+            } finally {
+                if (!opened) session.close();
+            }
+        } catch (UnavailableException | CameraNotAvailableException | RuntimeException error) {
+            installRequested = false;
+            Log.w("Contour", "Unable to start ARCore", error);
+            message("Scanner could not start", "Check camera access and Google Play Services for AR, then try again.");
+        } finally {
+            if (capture != null || !installRequested) pendingMode = null;
+            if (capture != null || pendingMode == null) installRequested = false;
+        }
+    }
+
+    private void showCapture(Session session, ScanMode mode) {
+        releaseScene();
+        root.removeAllViews();
+        arSession = session;
+        arActive = foreground;
+        captureMode = mode;
+        startedCapture = false;
+        processing = false;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        Reticle guide = new Reticle();
+        final CaptureView[] current = new CaptureView[1];
+        current[0] = new CaptureView(this, session, mode, status -> {
+            if (capture == current[0]) updateCapture(status);
+        }, marker -> {
+            if (capture == current[0]) guide.setMarker(marker);
+        });
+        capture = current[0];
+        surface = capture;
+        root.addView(capture, new FrameLayout.LayoutParams(-1, -1));
+
+        root.addView(guide, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout toolbar = row();
+        toolbar.setPadding(dp(10), 0, dp(13), 0);
+        toolbar.setBackground(shape(0xe719231d, 16, BORDER));
+        toolbar.setClickable(true);
+        toolbar.addView(action("Back", false, this::leaveCapture),
+                new LinearLayout.LayoutParams(dp(66), dp(48)));
+        TextView modeLabel = label(mode.title + " scan", 16, TEXT, true);
+        modeLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        toolbar.addView(modeLabel, new LinearLayout.LayoutParams(0, -1, 1));
+        FrameLayout.LayoutParams top = new FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP);
+        top.setMargins(dp(12), dp(10), dp(12), 0);
+        root.addView(toolbar, top);
+
+        LinearLayout panel = column();
+        panel.setPadding(dp(16), dp(12), dp(16), dp(14));
+        panel.setBackground(shape(0xf219231d, 18, BORDER));
+        panel.setClickable(true);
+        statusTitle = label("Starting camera", 20, TEXT, true);
+        statusHint = label("Point your camera at the subject.", 14, MUTED, false);
+        statusCount = label("", 12, ACCENT, true);
+        statusCount.setVisibility(View.GONE);
+        panel.addView(statusTitle);
+        add(panel, statusHint, 4, -2);
+        add(panel, statusCount, 7, -2);
+        subjectTracking = new Switch(this);
+        subjectTracking.setText(R.string.subject_tracking);
+        subjectTracking.setTextColor(TEXT);
+        subjectTracking.setMinHeight(dp(48));
+        subjectTracking.setOnCheckedChangeListener((view, enabled) -> {
+            guide.setTracking(enabled);
+            current[0].setSubjectTracking(enabled);
+        });
+        add(panel, subjectTracking, 4, 48);
+        captureButton = action("Start scan", true, () -> {
+            if (!startedCapture) {
+                startedCapture = true;
+                capture.begin();
+                captureButton.setText(R.string.finish_scan);
+                setEnabled(captureButton, false);
+            } else {
+                finishCapture();
+            }
+        });
+        add(panel, captureButton, 4, 52);
+        FrameLayout.LayoutParams bottom = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        bottom.setMargins(dp(12), 0, dp(12), dp(10));
+        root.addView(panel, bottom);
+        startSurface();
+    }
+
+    private void updateCapture(CaptureView.Status status) {
+        if (processing) return;
+        statusTitle.setText(status.title());
+        statusHint.setText(status.hint());
+        statusCount.setVisibility(startedCapture ? View.VISIBLE : View.GONE);
+        statusCount.setText(String.format(Locale.getDefault(), "%,d surface samples  ·  %,d viewpoints",
+                status.samples(), status.frames()));
+        if (startedCapture) setEnabled(captureButton, status.samples() >= 40);
+    }
+
+    private void finishCapture() {
+        if (processing || capture == null) return;
+        processing = true;
+        setEnabled(captureButton, false);
+        subjectTracking.setEnabled(false);
+        statusTitle.setText(R.string.building_model);
+        statusHint.setText(R.string.combining_surfaces);
+        CaptureView origin = capture;
+        String name = captureMode.title + " scan";
+        capture.take(data -> {
+            if (capture != origin || isDestroyed()) return;
+            work.execute(() -> {
+                MeshData mesh = data == null ? null : data.mesh();
+                if (mesh == null || mesh.vertices() == 0) {
+                    runOnUiThread(() -> {
+                        if (capture != origin || isDestroyed()) return;
+                        processing = false;
+                        subjectTracking.setEnabled(true);
+                        statusTitle.setText(R.string.more_depth_needed);
+                        statusHint.setText(R.string.capture_more_detail);
+                        origin.returnToScan();
+                    });
+                    return;
+                }
+                ScanStore.Entry entry = null;
+                try {
+                    entry = store.save(name, mesh);
+                } catch (IOException error) {
+                    Log.e("Contour", "Saving scan failed", error);
+                }
+                ScanStore.Entry saved = entry;
+                runOnUiThread(() -> {
+                    if (capture != origin || isDestroyed()) return;
+                    showReview(mesh, name, saved, false);
+                    if (saved == null) toast("Couldn’t save to the library. You can still export this model.");
+                });
+            });
+        });
+    }
+
+    private void leaveCapture() {
+        if (processing) {
+            toast("The scan is being saved.");
+            return;
+        }
+        if (startedCapture) {
+            new AlertDialog.Builder(this).setTitle("Discard this scan?")
+                    .setMessage("Captured surfaces from this session will be lost.")
+                    .setNegativeButton("Keep scanning", null)
+                    .setPositiveButton("Discard", (dialog, button) -> showHome()).show();
+        } else showHome();
+    }
+
+    private void openEntry(String id) {
+        if (loadingEntry || isDestroyed()) return;
+        loadingEntry = true;
+        openingEntryId = id;
+        work.execute(() -> {
+            try {
+                ScanStore.Entry entry = store.entry(id);
+                MeshData mesh = store.load(id);
+                runOnUiThread(() -> {
+                    loadingEntry = false;
+                    openingEntryId = null;
+                    if (!isDestroyed() && capture == null) showReview(mesh, entry.name(), entry, false);
+                });
+            } catch (IOException error) {
+                runOnUiThread(() -> {
+                    loadingEntry = false;
+                    openingEntryId = null;
+                    if (!isDestroyed()) toast("Couldn’t open the saved scan.");
+                });
+            }
+        });
+    }
+
+    private void showReview(MeshData mesh, String name, ScanStore.Entry entry, boolean isSample) {
+        releaseScene();
+        root.removeAllViews();
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        reviewMesh = mesh;
+        reviewName = name;
+        reviewEntry = entry;
+        reviewSample = isSample;
+
+        LinearLayout page = column();
+        page.setPadding(dp(16), dp(8), dp(16), dp(12));
+        root.addView(page, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout header = row();
+        header.addView(action("Back", false, this::showHome),
+                new LinearLayout.LayoutParams(dp(70), dp(48)));
+        TextView title = label(name, 21, TEXT, true);
+        title.setPadding(dp(9), 0, 0, 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        if (entry != null) {
+            header.addView(action("Delete", false, this::confirmDelete),
+                    new LinearLayout.LayoutParams(dp(75), dp(48)));
+        }
+        page.addView(header);
+
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackground(shape(PANEL, 16, BORDER));
+        stage.setClipToOutline(true);
+        ModelView viewer = new ModelView(this, mesh, true);
+        stage.addView(viewer, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams stageSize = new LinearLayout.LayoutParams(-1, 0, 1);
+        stageSize.topMargin = dp(10);
+        page.addView(stage, stageSize);
+        surface = viewer;
+        startSurface();
+
+        LinearLayout details = column();
+        details.setPadding(dp(14), dp(11), dp(14), dp(11));
+        details.setBackground(shape(PANEL, 14, BORDER));
+        String topology = mesh.faces() == 0
+                ? String.format(Locale.getDefault(), "Point cloud  ·  %,d points", mesh.vertices())
+                : String.format(Locale.getDefault(), "Mesh  ·  %,d triangles", mesh.faces());
+        details.addView(label(topology, 15, TEXT, true));
+        String spans = String.format(Locale.getDefault(), "Bounds  %.2f × %.2f × %.2f m",
+                mesh.extent(0), mesh.extent(1), mesh.extent(2));
+        add(details, label(spans, 13, MUTED, false), 4, -2);
+        add(page, details, 10, -2);
+        add(page, action("Export model", true, this::chooseFormat), 10, 52);
+    }
+
+    private void confirmDelete() {
+        ScanStore.Entry selected = reviewEntry;
+        if (selected == null) return;
+        new AlertDialog.Builder(this).setTitle("Delete this scan?")
+                .setMessage("This removes the scan from your library.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete", (dialog, button) -> {
+                    if (store.delete(selected.id())) showHome();
+                    else toast("Couldn’t delete the scan.");
+                }).show();
+    }
+
+    private void chooseFormat() {
+        if (pendingExport != null) return;
+        String[] names = {"GLB · 3D apps and web viewers", "PLY · point-cloud and mesh tools"};
+        new AlertDialog.Builder(this).setTitle("Export format")
+                .setItems(names, (dialog, index) -> {
+                    MeshExport.Format format = MeshExport.Format.values()[index];
+                    pendingExport = format;
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType(format.mime);
+                    intent.putExtra(Intent.EXTRA_TITLE,
+                            reviewName.toLowerCase(Locale.ROOT).replace(' ', '-') + "." + format.extension);
+                    try {
+                        startActivityForResult(intent, SAVE_DOCUMENT);
+                    } catch (android.content.ActivityNotFoundException error) {
+                        pendingExport = null;
+                        toast("A document picker is required to export.");
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == AppUpdates.ALLOW_INSTALL) {
+            appUpdates.installerSettingsReturned();
+            return;
+        }
+        if (request != SAVE_DOCUMENT) return;
+        MeshExport.Format format = pendingExport;
+        pendingExport = null;
+        if (result != RESULT_OK || data == null || data.getData() == null || format == null) return;
+        MeshData mesh = reviewMesh;
+        String restoredId = reviewEntry != null ? reviewEntry.id() : openingEntryId;
+        Uri target = data.getData();
+        if (mesh == null && restoredId == null) {
+            toast("Open the scan and try exporting again.");
+            return;
+        }
+        work.execute(() -> {
+            try (OutputStream stream = getContentResolver().openOutputStream(target, "wt")) {
+                if (stream == null) throw new IOException("The file could not be opened");
+                MeshExport.write(stream, mesh == null ? store.load(restoredId) : mesh, format);
+            } catch (IOException | SecurityException error) {
+                Log.w("Contour", "Export failed", error);
+                runOnUiThread(() -> toast("Couldn’t write the export."));
+                return;
+            }
+            runOnUiThread(() -> toast(format.extension.toUpperCase(Locale.ROOT) + " saved."));
+        });
+    }
+
+    private void startSurface() {
+        if (foreground && surface != null && !surfaceActive) {
+            surface.onResume();
+            surfaceActive = true;
+        }
+    }
+
+    private void pauseSurface() {
+        if (surface != null && surfaceActive) {
+            surface.onPause();
+            surfaceActive = false;
+        }
+    }
+
+    private void releaseScene() {
+        pauseSurface();
+        if (surface != null) {
+            root.removeView(surface);
+            surface = null;
+        }
+        capture = null;
+        if (arSession != null) {
+            if (arActive) arSession.pause();
+            arSession.close();
+            arSession = null;
+            arActive = false;
+        }
+    }
+
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    private LinearLayout row() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setGravity(Gravity.CENTER_VERTICAL);
+        return layout;
+    }
+
+    private void add(LinearLayout parent, View child, int top, int height) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, height < 0 ? height : dp(height));
+        params.topMargin = dp(top);
+        parent.addView(child, params);
+    }
+
+    private TextView label(String text, float size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setIncludeFontPadding(false);
+        if (bold) view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return view;
+    }
+
+    private TextView action(String text, boolean primary, Runnable run) {
+        TextView button = label(text, primary ? 16 : 14, primary ? INK : TEXT, true);
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(ripple(primary ? ACCENT : PANEL, 12, primary ? 0 : BORDER));
+        button.setFocusable(true);
+        button.setOnClickListener(view -> run.run());
+        button.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host,
+                    android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName("android.widget.Button");
+            }
+        });
+        return button;
+    }
+
+    private void setEnabled(View button, boolean enabled) {
+        button.setEnabled(enabled);
+        button.setAlpha(enabled ? 1f : .49f);
+    }
+
+    private GradientDrawable shape(int color, int radius, int stroke) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radius));
+        if (stroke != 0) drawable.setStroke(dp(1), stroke);
+        return drawable;
+    }
+
+    private RippleDrawable ripple(int color, int radius, int stroke) {
+        return new RippleDrawable(ColorStateList.valueOf(0x32ffffff), shape(color, radius, stroke), null);
+    }
+
+    private void message(String title, String description) {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this).setTitle(title).setMessage(description).setPositiveButton("OK", null).show();
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private final class Reticle extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int touchSlop;
+        private boolean tracking;
+        private CaptureView.Marker marker;
+        private float touchX;
+        private float touchY;
+        private SubjectTracker.ScreenPoint tap;
+
+        Reticle() {
+            super(MainActivity.this);
+            touchSlop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            paint.setColor(0xc7dcffce);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(1.5f));
+        }
+
+        void setTracking(boolean enabled) {
+            tracking = enabled;
+            marker = null;
+            setClickable(enabled);
+            setFocusable(enabled);
+            setContentDescription(enabled ? getString(R.string.choose_scan_subject) : null);
+            setImportantForAccessibility(enabled ? IMPORTANT_FOR_ACCESSIBILITY_YES : IMPORTANT_FOR_ACCESSIBILITY_NO);
+            invalidate();
+        }
+
+        void setMarker(CaptureView.Marker update) {
+            if (!tracking) return;
+            marker = update;
+            invalidate();
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            if (!tracking || processing) return false;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    touchX = event.getX();
+                    touchY = event.getY();
+                    return true;
+                }
+                case MotionEvent.ACTION_UP -> {
+                    float x = event.getX();
+                    float y = event.getY();
+                    if (getWidth() > 0 && getHeight() > 0 && x >= 0 && x < getWidth()
+                            && y >= 0 && y < getHeight()
+                            && Math.hypot(x - touchX, y - touchY) < touchSlop) {
+                        tap = new SubjectTracker.ScreenPoint(x / getWidth(), y / getHeight());
+                        performClick();
+                    }
+                    return true;
+                }
+                default -> { return true; }
+            }
+        }
+
+        @Override public boolean performClick() {
+            super.performClick();
+            if (!tracking || processing || capture == null) return false;
+            SubjectTracker.ScreenPoint point = tap == null ? new SubjectTracker.ScreenPoint(.5f, .5f) : tap;
+            tap = null;
+            setMarker(new CaptureView.Marker(point, null));
+            capture.selectSubject(point.x(), point.y());
+            return true;
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (tracking && marker == null) return;
+            float cx = tracking ? marker.point().x() * getWidth() : getWidth() / 2f;
+            float cy = tracking ? marker.point().y() * getHeight() : getHeight() / 2f;
+            paint.setColor(!tracking || marker.quality() == FocusQuality.Result.SHARP ? 0xc7dcffce : 0xf2ffd18a);
+            float edge = dp(31);
+            float tick = dp(11);
+            for (int x = -1; x <= 1; x += 2) {
+                for (int y = -1; y <= 1; y += 2) {
+                    float px = cx + x * edge;
+                    float py = cy + y * edge;
+                    canvas.drawLine(px, py, px - x * tick, py, paint);
+                    canvas.drawLine(px, py, px, py - y * tick, paint);
+                }
+            }
+            canvas.drawCircle(cx, cy, dp(2), paint);
+        }
+    }
+}

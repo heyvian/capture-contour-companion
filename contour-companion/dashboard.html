@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contour Companion</title>
+<link rel="stylesheet" href="{{.Base}}app.css">
+<script defer src="{{.Base}}app.js"></script>
+</head>
+<body>
+<main>
+<header>
+  <div><p class="brand">CONTOUR</p><h1>Companion</h1></div>
+  <div class="machine"><span class="dot"></span>{{.Name}}</div>
+</header>
+{{if .Notice}}<p class="notice" role="status">{{.Notice}}</p>{{end}}
+<section class="machine-spec" aria-label="PC status">
+  <div><span>Processing engine</span><strong id="processing-engine-status" data-colmap="{{if .Engine}}Ready{{if .EngineVersion}} · {{.EngineVersion}}{{end}}{{else}}Setup required{{end}}">{{if .InstallingDriver}}Paused for NVIDIA update{{else if .Installing}}Installing COLMAP{{else if .Engine}}Ready{{if .EngineVersion}} · {{.EngineVersion}}{{end}}{{else}}Setup required{{end}}</strong></div>
+  <div><span>Graphics</span><strong>{{if .Hardware.GPU}}{{.Hardware.GPU}}{{else}}GPU not detected{{end}}</strong></div>
+  <div><span>Resources</span><strong>{{.Hardware.Cores}} CPU threads{{if .Hardware.VRAM}} · {{.Hardware.VRAM}} MiB VRAM{{end}}</strong></div>
+</section>
+<div class="columns">
+<section class="panel">
+  <h2>Pair a device</h2>
+  <p>Scan a one-time QR code with Android or copy the code to your device.</p>
+  <form action="{{.Base}}invite" method="post">
+    <label for="address">This PC’s address</label>
+    <input id="address" name="address" list="addresses" value="{{index .Addresses 0}}" required>
+    <datalist id="addresses">{{range .Addresses}}<option value="{{.}}"></option>{{end}}{{if .MagicDNS}}<option value="{{.MagicDNS}}">Tailscale MagicDNS</option>{{end}}</datalist>
+    {{if .MagicDNS}}<button type="button" class="engine" data-address="{{.MagicDNS}}">Use Tailscale address</button>
+    <small>Use this address when your phone is on the same Tailscale network, including away from home.</small>{{end}}
+    <div class="actions">
+      <button name="role" value="phone" class="primary">Pair Android</button>
+      <button name="role" value="pc">Pair another PC</button>
+    </div>
+  </form>
+  {{if .Invite}}
+  <div class="invite">
+    {{if eq .InviteRole "phone"}}
+    <p>In Android Contour, open PC processing, tap Pair a PC, then Scan QR code.</p>
+    <button type="button" class="qr-button" data-show-qr aria-label="Enlarge pairing QR code"><img class="pair-qr" src="{{.Base}}invite.png" alt="Android pairing QR code"></button>
+    <dialog id="pair-qr-dialog" aria-labelledby="pair-qr-title">
+      <div class="section-title"><h2 id="pair-qr-title">Pair Android</h2><form method="dialog"><button>Close</button></form></div>
+      <img class="pair-qr" alt="Enlarged Android pairing QR code">
+      <p>Expires {{.Expires}}.</p>
+    </dialog>
+    {{end}}
+    <label for="invite">Code · expires {{.Expires}}</label>
+    <textarea readonly id="invite" rows="3" spellcheck="false">{{.Invite}}</textarea>
+    <button type="button" data-copy="invite">Copy code</button>
+  </div>
+  {{end}}
+  {{if .Devices}}<h3>Paired devices</h3>
+  <ul class="devices">{{range .Devices}}
+    <li><span>{{.Name}}</span><form action="{{$.Base}}revoke" method="post"><input type="hidden" name="id" value="{{.ID}}"><button class="quiet">Revoke</button></form></li>
+  {{end}}</ul>{{end}}
+</section>
+<section class="panel">
+  <h2>PC settings</h2>
+  <form action="{{.Base}}settings" method="post">
+    <label for="name">PC name</label>
+    <input id="name" name="name" maxlength="64" value="{{.Name}}" required>
+    <div class="actions"><button>Save name</button></div>
+  </form>
+  {{if and .Windows (or (not .Engine) .EngineUpdate)}}
+  <form action="{{.Base}}engine" method="post" class="engine">
+    <button {{if .Installing}}disabled{{end}}>{{if .EngineUpdate}}Update COLMAP to {{.EngineUpdate}}{{else}}Install COLMAP{{end}}</button>
+    <small>Companion downloads, verifies, and configures the Windows CUDA package.</small>
+  </form>
+  {{end}}
+  {{if .EngineNote}}<small>{{.EngineNote}}</small>{{end}}
+  {{if .Windows}}
+  <div class="divider"></div>
+  <h3>Software updates</h3>
+  <form action="{{.Base}}updates" method="post" class="engine">
+    <button {{if .Checking}}disabled{{end}}>{{if .Checking}}Checking for updates…{{else}}Check for updates{{end}}</button>
+    <a href="{{.Base}}">Refresh status</a>
+  </form>
+  {{if .DriverVersion}}<small>NVIDIA driver {{.DriverVersion}}</small>{{end}}
+  {{if .DriverNote}}<small>{{.DriverNote}}</small>{{end}}
+  {{if .DriverUpdate.Version}}
+  <form action="{{.Base}}driver" method="post" class="engine" data-confirm="Download this NVIDIA driver and open its Windows installer?">
+    <button id="driver-install-button" data-title="Install NVIDIA driver {{.DriverUpdate.Version}}" {{if .InstallingDriver}}disabled{{end}}>{{if .InstallingDriver}}NVIDIA update in progress…{{else}}Install NVIDIA driver {{.DriverUpdate.Version}}{{end}}</button>
+    <small>{{.DriverUpdate.Name}}{{if .DriverUpdate.SizeLabel}} · {{.DriverUpdate.SizeLabel}}{{end}}</small>
+  </form>
+  {{end}}
+  <section class="driver-progress" data-driver-progress="{{.Base}}driver-progress" hidden>
+    <p role="status" data-driver-message></p>
+    <progress max="100" aria-label="NVIDIA driver download" hidden></progress>
+  </section>
+  <p><a href="https://www.nvidia.com/en-us/software/nvidia-app/" rel="noreferrer" target="_blank">NVIDIA App</a></p>
+  <div class="divider"></div>
+  <section data-app-updates="{{.Base}}app-update-status" aria-label="Companion updates">
+    <h3>Companion {{.AppVersion}}</h3>
+    <p role="status" data-app-update-message></p>
+    <div class="actions">
+      <form action="{{.Base}}app-update-check" method="post"><button>Check app updates</button></form>
+      <form action="{{.Base}}app-update-install" method="post" data-app-update-install hidden><button>Install update</button></form>
+    </div>
+    <form class="engine" action="{{.Base}}app-update-auto" method="post">
+      {{if .AutoUpdate}}<button name="enabled" value="0">Turn off automatic updates</button>
+      {{else}}<button name="enabled" value="1">Enable automatic updates</button>{{end}}
+      <small>Verified updates install after current scans finish and Companion restarts.</small>
+    </form>
+  </section>
+  {{end}}
+  <details class="engine">
+    <summary>Advanced settings</summary>
+    <form action="{{.Base}}settings" method="post">
+      <label for="engine">Use an existing COLMAP folder or executable</label>
+      <input id="engine" name="engine" placeholder="C:\Tools\COLMAP" value="{{.Engine}}">
+      <div class="actions"><button {{if .Installing}}disabled{{end}}>Save engine path</button></div>
+    </form>
+  </details>
+  <div class="divider"></div>
+  <h3>Split processing</h3>
+  {{if .Partner}}
+  <p>Linked to <strong>{{.Partner}}</strong>.</p>
+  <form action="{{.Base}}unpartner" method="post"><button>Disconnect partner</button></form>
+  {{else}}
+  <p>Generate a PC code on your second machine and paste it here.</p>
+  <form action="{{.Base}}partner" method="post">
+    <label for="partner">Second PC’s pairing code</label>
+    <input id="partner" name="code" placeholder="contour:v1:…" autocomplete="off" spellcheck="false" required>
+    <div class="actions"><button>Link partner</button></div>
+  </form>
+  {{end}}
+</section>
+</div>
+<section class="panel queue">
+  <div class="section-title"><h2>Scan queue</h2><a href="{{.Base}}">Refresh</a></div>
+  {{if .Jobs}}
+  <ul class="jobs">{{range .Jobs}}<li>
+    <div><strong>{{if eq .Kind "depth"}}Partner depth job{{else}}{{.Photos}} photos{{end}}</strong><small>{{.Quality}} quality · {{.Status}}{{if .ResultKind}} · {{.ResultKind}}{{end}}</small>
+    {{if .Message}}<small>{{.Message}}</small>{{end}}</div>
+    <div class="actions">
+      {{if eq .Status "done"}}{{if ne .Kind "depth"}}<a href="{{$.Base}}result/{{.ID}}">Download PLY</a>{{end}}{{end}}
+      {{if or (eq .Status "failed") (eq .Status "processing")}}<a href="{{$.Base}}log/{{.ID}}">Job log</a>{{end}}
+      {{if ne .Status "processing"}}<form action="{{$.Base}}delete" method="post" data-confirm="Delete this job and its files?"><input type="hidden" name="id" value="{{.ID}}"><button class="quiet">Delete</button></form>{{end}}
+    </div>
+  </li>{{end}}</ul>
+  {{else}}<p>Scans sent to this PC will appear here.</p>{{end}}
+</section>
+<footer><p>Keep Companion open while this PC receives or processes scans.</p><form action="{{.Base}}stop" method="post" data-confirm="Stop Contour Companion? Running scans will return to the queue."><button class="quiet">Stop Companion</button></form></footer>
+</main>
+</body>
+</html>

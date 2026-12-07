@@ -1,0 +1,45 @@
+plugins {
+    id 'com.android.application'
+}
+
+def contourSigningFile = project.findProperty('contourSigningFile')
+
+android {
+    namespace 'com.contourscan.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.contourscan.app'
+        minSdk 26
+        targetSdk 35
+        versionCode Integer.parseInt((project.findProperty('contourVersionCode') ?: '4').toString())
+        versionName project.findProperty('contourVersion') ?: '0.2.3'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    if (contourSigningFile) {
+        signingConfigs {
+            distribution {
+                storeFile file(contourSigningFile)
+                storePassword System.getenv('CONTOUR_ANDROID_STORE_PASSWORD') ?: 'android'
+                keyAlias System.getenv('CONTOUR_ANDROID_KEY_ALIAS') ?: 'androiddebugkey'
+                keyPassword System.getenv('CONTOUR_ANDROID_KEY_PASSWORD') ?: 'android'
+            }
+        }
+        buildTypes {
+            release {
+                signingConfig signingConfigs.distribution
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'com.google.ar:core:1.48.0'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation "androidx.core:core:1.15.0"
+}

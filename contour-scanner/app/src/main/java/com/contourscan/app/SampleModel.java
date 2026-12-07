@@ -1,0 +1,58 @@
+package com.contourscan.app;
+
+import java.util.Random;
+
+final class SampleModel {
+    static MeshData create() {
+        int rings = 14;
+        int sides = 27;
+        int bottom = (rings - 1) * sides + 1;
+        float[] positions = new float[(bottom + 1) * 3];
+        int[] colors = new int[bottom + 1];
+        int[] faces = new int[(rings - 1) * sides * 6];
+        Random noise = new Random(63);
+        positions[1] = .211f;
+        colors[0] = 0xb5c9a1;
+        for (int ring = 1; ring < rings; ring++) {
+            double latitude = Math.PI * ring / rings;
+            for (int side = 0; side < sides; side++) {
+                double angle = 2 * Math.PI * (side + .32 * (ring % 2)) / sides;
+                double r = 1 + .13 * Math.sin(angle * 3 + latitude * 2)
+                        + .06 * Math.cos(angle * 8 - latitude * 5) + noise.nextDouble() * .085;
+                int vertex = (ring - 1) * sides + side + 1;
+                positions[vertex * 3] = (float) (.285 * r * Math.sin(latitude) * Math.cos(angle));
+                positions[vertex * 3 + 1] = (float) (.21 * r * Math.cos(latitude)
+                        + .035 * Math.sin(latitude) * Math.cos(angle));
+                positions[vertex * 3 + 2] = (float) (.205 * r * Math.sin(latitude) * Math.sin(angle));
+                float shade = (float) (.43 + .18 * Math.cos(angle * 2 - latitude * 5)
+                        + .22 * noise.nextDouble());
+                int base = MeshData.mixColor(0x3d5746, 0xb9d2a1, shade);
+                colors[vertex] = MeshData.mixColor(base, 0xd3b48a,
+                        (float) Math.max(0, .8 * Math.sin(latitude * 10 - angle * .8) - .46));
+            }
+        }
+        positions[bottom * 3 + 1] = -.217f;
+        colors[bottom] = 0x526b52;
+        int index = 0;
+        for (int side = 0; side < sides; side++) {
+            int next = (side + 1) % sides;
+            faces[index++] = 0;
+            faces[index++] = next + 1;
+            faces[index++] = side + 1;
+            for (int ring = 0; ring < rings - 2; ring++) {
+                int a = ring * sides + side + 1;
+                int b = ring * sides + next + 1;
+                faces[index++] = a;
+                faces[index++] = b;
+                faces[index++] = a + sides;
+                faces[index++] = b;
+                faces[index++] = b + sides;
+                faces[index++] = a + sides;
+            }
+            faces[index++] = bottom;
+            faces[index++] = bottom - sides + side;
+            faces[index++] = bottom - sides + next;
+        }
+        return new MeshData(positions, colors, faces);
+    }
+}
