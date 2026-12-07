@@ -4,6 +4,7 @@ import android.content.Context;
 import android.util.AtomicFile;
 import android.util.Log;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -15,11 +16,20 @@ import java.util.Random;
 
 final class SampleModel {
     private static final String CUSTOM_ASSET = "contour-sample.ply";
+    private static final String IMPORTED_SAMPLE = "imported-sample.ply";
     private static final long MAX_CUSTOM_BYTES = 16L << 20;
 
     record Sample(MeshData mesh, String name, boolean metric) {}
 
     static Sample load(Context context) {
+        AtomicFile imported = new AtomicFile(new File(context.getFilesDir(), IMPORTED_SAMPLE));
+        try (InputStream in = imported.openRead()) {
+            return custom(PlyImport.read(in, null).mesh());
+        } catch (FileNotFoundException absent) {
+            // Use the bundled or cached sample until the user imports a model.
+        } catch (IOException error) {
+            Log.w("Contour", "Could not read the imported sample", error);
+        }
         AtomicFile saved = new AtomicFile(new File(context.getFilesDir(), CUSTOM_ASSET));
         try (InputStream in = context.getAssets().open(CUSTOM_ASSET)) {
             MeshData mesh = PlyImport.read(in, null).mesh();
@@ -45,6 +55,25 @@ final class SampleModel {
         return new Sample(mesh, "3D scan sample", false);
     }
 
+    static Sample importPly(Context context, InputStream source) throws IOException {
+        File temporary = File.createTempFile("sample-", ".ply", context.getCacheDir());
+        try {
+            try (FileOutputStream output = new FileOutputStream(temporary)) {
+                PcClient.copy(source, output, MAX_CUSTOM_BYTES, null);
+            }
+            MeshData mesh;
+            try (InputStream input = new FileInputStream(temporary)) {
+                mesh = PlyImport.read(input, null).mesh();
+            }
+            try (InputStream input = new FileInputStream(temporary)) {
+                writeSaved(new AtomicFile(new File(context.getFilesDir(), IMPORTED_SAMPLE)), input);
+            }
+            return custom(mesh);
+        } finally {
+            temporary.delete();
+        }
+    }
+
     private static boolean matchesPackagedSample(Context context, AtomicFile saved) {
         try (InputStream local = saved.openRead(); InputStream packaged = context.getAssets().open(CUSTOM_ASSET)) {
             return Arrays.equals(digest(local), digest(packaged));
@@ -66,14 +95,21 @@ final class SampleModel {
     }
 
     private static void saveCustom(Context context, AtomicFile saved) {
-        FileOutputStream out = null;
         try (InputStream in = context.getAssets().open(CUSTOM_ASSET)) {
-            out = saved.startWrite();
+            writeSaved(saved, in);
+        } catch (IOException error) {
+            Log.w("Contour", "Could not keep the custom sample for future updates", error);
+        }
+    }
+
+    private static void writeSaved(AtomicFile saved, InputStream in) throws IOException {
+        FileOutputStream out = saved.startWrite();
+        try {
             PcClient.copy(in, out, MAX_CUSTOM_BYTES, null);
             saved.finishWrite(out);
         } catch (IOException error) {
-            if (out != null) saved.failWrite(out);
-            Log.w("Contour", "Could not keep the custom sample for future updates", error);
+            saved.failWrite(out);
+            throw error;
         }
     }
 

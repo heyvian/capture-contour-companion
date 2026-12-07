@@ -30,11 +30,13 @@ For optional PC processing, generate an Android pairing invitation in Companion,
 
 Open **Updates** on the home screen to check GitHub Releases. Contour verifies a signed release manifest and the APK checksum. Enable automatic Wi-Fi downloads to prepare updates while Contour is open. Android asks you to approve installation.
 
+Open the sample from Home and choose **Import PLY** to replace it on your phone. The file picker accepts a PLY of up to 16 MiB.
+
 ## Build
 
 Use Android Studio or the Gradle wrapper with JDK 17 or newer and Android SDK 35.
 
-To supply a private sample, place a colored mesh named `contour-sample.ply` in an assets directory outside the checkout and add `-PcontourSampleAssets=/path/to/private/assets` to the build. Contour saves the sample on first launch so subsequent updates can open it from the home screen.
+To bundle a sample, place a colored mesh named `contour-sample.ply` in an assets directory outside the checkout and add `-PcontourSampleAssets=/path/to/sample/assets` to the build. Contour saves the sample on first launch so subsequent updates can open it from the home screen.
 
 ```sh
 ./gradlew assembleDebug

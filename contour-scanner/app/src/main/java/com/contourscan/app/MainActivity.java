@@ -48,6 +48,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.DateFormat;
 import java.util.ArrayList;
@@ -70,6 +71,7 @@ public final class MainActivity extends Activity {
     private static final int INK = Color.rgb(22, 36, 15);
     private static final int CAMERA_PERMISSION = 81;
     private static final int SAVE_DOCUMENT = 82;
+    private static final int IMPORT_SAMPLE = 83;
 
     private final ExecutorService work = Executors.newSingleThreadExecutor();
     private final ExecutorService pcLookup = Executors.newSingleThreadExecutor();
@@ -882,6 +884,9 @@ public final class MainActivity extends Activity {
         if (entry != null) {
             header.addView(action("Delete", false, this::confirmDelete),
                     new LinearLayout.LayoutParams(dp(75), dp(48)));
+        } else if (isSample) {
+            header.addView(action("Import PLY", false, this::chooseSampleFile),
+                    new LinearLayout.LayoutParams(dp(90), dp(48)));
         }
         page.addView(header);
 
@@ -954,10 +959,45 @@ public final class MainActivity extends Activity {
                 }).setNegativeButton("Cancel", null).show();
     }
 
+    private void chooseSampleFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, IMPORT_SAMPLE);
+        } catch (android.content.ActivityNotFoundException error) {
+            toast("A document picker is required to import a PLY file.");
+        }
+    }
+
+    private void importSample(Uri uri) {
+        toast("Importing sample…");
+        work.execute(() -> {
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("Could not read the selected file.");
+                SampleModel.Sample imported = SampleModel.importPly(this, input);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    sample = imported;
+                    if (reviewSample || atLibrary()) openSample();
+                });
+            } catch (IOException | SecurityException error) {
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    message("Couldn’t import the sample", error.getMessage());
+                });
+            }
+        });
+    }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == AppUpdates.ALLOW_INSTALL) {
             appUpdates.installerSettingsReturned();
+            return;
+        }
+        if (request == IMPORT_SAMPLE) {
+            if (result == RESULT_OK && data != null && data.getData() != null) importSample(data.getData());
             return;
         }
         if (request != SAVE_DOCUMENT) return;
