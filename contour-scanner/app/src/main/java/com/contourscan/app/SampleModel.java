@@ -1,9 +1,60 @@
 package com.contourscan.app;
 
+import android.content.Context;
+import android.util.AtomicFile;
+import android.util.Log;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Random;
 
 final class SampleModel {
-    static MeshData create() {
+    private static final String CUSTOM_ASSET = "contour-sample.ply";
+    private static final long MAX_CUSTOM_BYTES = 16L << 20;
+
+    record Sample(MeshData mesh, String name, boolean metric) {}
+
+    static Sample load(Context context) {
+        AtomicFile saved = new AtomicFile(new File(context.getFilesDir(), CUSTOM_ASSET));
+        try (InputStream in = saved.openRead()) {
+            return custom(PlyImport.read(in, null).mesh());
+        } catch (FileNotFoundException absent) {
+            // A fresh installation can carry a private sample asset.
+        } catch (IOException error) {
+            Log.w("Contour", "Could not read the saved sample", error);
+        }
+
+        try (InputStream in = context.getAssets().open(CUSTOM_ASSET)) {
+            MeshData mesh = PlyImport.read(in, null).mesh();
+            saveCustom(context, saved);
+            return custom(mesh);
+        } catch (FileNotFoundException absent) {
+            // The standard release uses the bundled procedural sample.
+        } catch (IOException error) {
+            Log.w("Contour", "Could not read the packaged sample", error);
+        }
+        return new Sample(create(), "Field sample", true);
+    }
+
+    private static Sample custom(MeshData mesh) {
+        return new Sample(mesh, "Pelvis scan sample", false);
+    }
+
+    private static void saveCustom(Context context, AtomicFile saved) {
+        FileOutputStream out = null;
+        try (InputStream in = context.getAssets().open(CUSTOM_ASSET)) {
+            out = saved.startWrite();
+            PcClient.copy(in, out, MAX_CUSTOM_BYTES, null);
+            saved.finishWrite(out);
+        } catch (IOException error) {
+            if (out != null) saved.failWrite(out);
+            Log.w("Contour", "Could not keep the custom sample for future updates", error);
+        }
+    }
+
+    private static MeshData create() {
         int rings = 14;
         int sides = 27;
         int bottom = (rings - 1) * sides + 1;

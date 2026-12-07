@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService pcLookup = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable pollPcScans = this::refreshPcScans;
-    private final MeshData sample = SampleModel.create();
+    private SampleModel.Sample sample;
     private FrameLayout root;
     private AppUpdates appUpdates;
     private TextView updateAction;
@@ -119,6 +119,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
         store = new ScanStore(getFilesDir());
         remote = new RemoteStore(this);
+        sample = SampleModel.load(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -142,7 +143,7 @@ public final class MainActivity extends Activity {
         String export = saved.getString("export");
         if (export != null) pendingExport = MeshExport.Format.valueOf(export);
         String id = saved.getString("entry");
-        if (saved.getBoolean("sample")) showReview(sample, "Field sample", null, true);
+        if (saved.getBoolean("sample")) openSample();
         else if (id != null) openEntry(id);
     }
 
@@ -251,18 +252,18 @@ public final class MainActivity extends Activity {
         sampleCard.setPadding(dp(1), dp(1), dp(1), dp(1));
         sampleCard.setClipToOutline(true);
         FrameLayout stage = new FrameLayout(this);
-        ModelView viewer = new ModelView(this, sample, false);
+        ModelView viewer = new ModelView(this, sample.mesh(), false);
         stage.addView(viewer, new FrameLayout.LayoutParams(-1, -1));
         TextView sampleLink = new TextView(this);
         sampleLink.setContentDescription("Open the sample 3D model");
-        sampleLink.setOnClickListener(view -> showReview(sample, "Field sample", null, true));
+        sampleLink.setOnClickListener(view -> openSample());
         stage.addView(sampleLink, new FrameLayout.LayoutParams(-1, -1));
         sampleCard.addView(stage, new LinearLayout.LayoutParams(-1, dp(185)));
         LinearLayout sampleBar = row();
         sampleBar.setPadding(dp(14), 0, dp(5), 0);
         sampleBar.addView(label("Explore a sample model", 15, TEXT, true),
                 new LinearLayout.LayoutParams(0, -2, 1));
-        sampleBar.addView(action("Open", false, () -> showReview(sample, "Field sample", null, true)),
+        sampleBar.addView(action("Open", false, this::openSample),
                 new LinearLayout.LayoutParams(dp(72), dp(48)));
         sampleCard.addView(sampleBar, new LinearLayout.LayoutParams(-1, dp(55)));
         add(page, sampleCard, 17, -2);
@@ -764,6 +765,10 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void openSample() {
+        showReview(sample.mesh(), sample.name(), null, true);
+    }
+
     private void openPcScan(RemoteStore.Completed scan) {
         if (loadingEntry || pcDownload != null || !atLibrary()) return;
         boolean wifiOnly = remote.wifiOnly();
@@ -872,8 +877,9 @@ public final class MainActivity extends Activity {
                 : String.format(Locale.getDefault(), "Mesh  ·  %,d triangles", mesh.faces());
         details.addView(label(topology, 15, TEXT, true));
         if (draft != null) add(details, label("On-device depth preview", 13, MUTED, false), 4, -2);
+        boolean metric = isSample ? sample.metric() : entry == null || !entry.pcScan();
         String spans = String.format(Locale.getDefault(), "Bounds  %.2f × %.2f × %.2f%s",
-                mesh.extent(0), mesh.extent(1), mesh.extent(2), entry != null && entry.pcScan() ? "" : " m");
+                mesh.extent(0), mesh.extent(1), mesh.extent(2), metric ? " m" : "");
         add(details, label(spans, 13, MUTED, false), 4, -2);
         add(page, details, 10, -2);
         boolean canSend = draft != null && draft.photos().size() >= PcClient.MIN_PHOTOS;
@@ -932,6 +938,7 @@ public final class MainActivity extends Activity {
         pendingExport = null;
         if (result != RESULT_OK || data == null || data.getData() == null || format == null) return;
         MeshData mesh = reviewMesh;
+        boolean metricSample = !reviewSample || sample.metric();
         ScanStore.Entry current = reviewEntry;
         String restoredId = current != null ? current.id() : openingEntryId;
         Uri target = data.getData();
@@ -943,7 +950,8 @@ public final class MainActivity extends Activity {
             try (OutputStream stream = getContentResolver().openOutputStream(target, "wt")) {
                 if (stream == null) throw new IOException("The file could not be opened");
                 ScanStore.Entry entry = current == null && restoredId != null ? store.entry(restoredId) : current;
-                MeshExport.write(stream, mesh == null ? store.load(restoredId) : mesh, format, entry == null || !entry.pcScan());
+                MeshExport.write(stream, mesh == null ? store.load(restoredId) : mesh, format,
+                        metricSample && (entry == null || !entry.pcScan()));
             } catch (IOException | SecurityException error) {
                 Log.w("Contour", "Export failed", error);
                 runOnUiThread(() -> toast("Couldn’t write the export."));

@@ -3,6 +3,7 @@ plugins {
 }
 
 def contourSigningFile = project.findProperty('contourSigningFile')
+def contourSampleAssets = project.findProperty('contourSampleAssets')
 
 android {
     namespace 'com.contourscan.app'
@@ -19,6 +20,10 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+
+    if (contourSampleAssets) {
+        sourceSets.main.assets.srcDir file(contourSampleAssets)
     }
 
     if (contourSigningFile) {

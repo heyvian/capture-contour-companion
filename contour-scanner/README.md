@@ -34,6 +34,8 @@ Open **Updates** on the home screen to check GitHub Releases. Contour verifies a
 
 Use Android Studio or the Gradle wrapper with JDK 17 or newer and Android SDK 35.
 
+To supply a private sample, place a colored mesh named `contour-sample.ply` in an assets directory outside the checkout and add `-PcontourSampleAssets=/path/to/private/assets` to the build. Contour saves the sample on first launch so subsequent updates can open it from the home screen.
+
 ```sh
 ./gradlew assembleDebug
 ```
