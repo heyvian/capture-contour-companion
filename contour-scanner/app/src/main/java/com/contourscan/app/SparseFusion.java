@@ -22,6 +22,7 @@ final class SparseFusion {
     };
 
     private final float step;
+    private final float radius;
     private final float radiusSquared;
     private final long[] keys = new long[GRID_CAPACITY];
     private final float[] distance = new float[GRID_CAPACITY];
@@ -46,6 +47,7 @@ final class SparseFusion {
 
     SparseFusion(float step, float radius, boolean confirmSurface) {
         this.step = step;
+        this.radius = radius;
         this.radiusSquared = radius * radius;
         observations = confirmSurface ? new byte[GRID_CAPACITY] : null;
     }
@@ -82,7 +84,9 @@ final class SparseFusion {
     // Ray is expressed in scan coordinates per meter of optical-axis depth.
     void integrate(float x, float y, float z, float rayX, float rayY, float rayZ,
                    int rgb, float confidence) {
-        if (y < floor || x * x + y * y + z * z > radiusSquared) return;
+        float horizontal = x * x + z * z;
+        if (y < floor || (observations != null ? Math.abs(y) > radius || horizontal > radiusSquared
+                : horizontal + y * y > radiusSquared)) return;
         float rayLengthSquared = rayX * rayX + rayY * rayY + rayZ * rayZ;
         float truncation = step * 2.5f;
         float depthStride = step * 0.7f / (float) Math.sqrt(rayLengthSquared);
@@ -114,7 +118,7 @@ final class SparseFusion {
     }
 
     MeshData points(int limit) {
-        return points(limit, false);
+        return points(limit, observations != null);
     }
 
     private MeshData points(int limit, boolean confirmedOnly) {
@@ -179,7 +183,7 @@ final class SparseFusion {
             }
             for (int[] tetra : TETRAHEDRA) output.tetrahedron(cube, tetra);
         }
-        if (output.triangles.size == 0) return points(MAX_CELLS, observations != null);
+        if (output.triangles.size == 0) return points(MAX_CELLS);
         return new MeshData(output.positions.copy(), output.colors.copy(), output.triangles.copy());
     }
 

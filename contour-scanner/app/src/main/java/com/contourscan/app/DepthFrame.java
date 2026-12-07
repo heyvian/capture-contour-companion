@@ -120,20 +120,55 @@ final class DepthFrame {
         return SubjectAppearance.from(samples, count);
     }
 
-    ForegroundMask foreground(float[] cameraToScan, float[] localCenter, float radius, float floor, float farDepth,
-                              SubjectAppearance appearance) {
+    float supportHeight(float[] matrix, float selectedY, float radius) {
+        ObjectDepth.SupportSamples samples = new ObjectDepth.SupportSamples(selectedY, radius);
+        int stride = Math.max(2, dense.width / 96);
+        float sx = (float) reference[0] / dense.width / focal[0];
+        float sy = (float) reference[1] / dense.height / focal[1];
+        float cx = principal[0] / focal[0];
+        float cy = principal[1] / focal[1];
+        for (int y = 0; y + stride < dense.height; y += stride) {
+            float rayY = cy - y * sy;
+            for (int x = 0; x + stride < dense.width; x += stride) {
+                int mm = dense.depth(x, y);
+                if (mm < MIN_DEPTH_MM) continue;
+                float depth = mm / 1000f;
+                float rayX = x * sx - cx;
+                float px = depth * rayX;
+                float py = depth * rayY;
+                float lx = matrix[12] + matrix[0] * px + matrix[4] * py - matrix[8] * depth;
+                float ly = matrix[13] + matrix[1] * px + matrix[5] * py - matrix[9] * depth;
+                float lz = matrix[14] + matrix[2] * px + matrix[6] * py - matrix[10] * depth;
+                if (!samples.nearSubject(lx, ly, lz)) continue;
+                float right = dense.depth(x + stride, y) / 1000f;
+                float down = dense.depth(x, y + stride) / 1000f;
+                if (Math.abs(right - depth) > .07f || Math.abs(down - depth) > .07f) continue;
+                if (isLevel(matrix, (right - depth) * rayX + right * stride * sx,
+                        (right - depth) * rayY, depth - right)
+                        && isLevel(matrix, (down - depth) * rayX,
+                        (down - depth) * rayY - down * stride * sy, depth - down)) {
+                    samples.add(lx, ly, lz);
+                }
+            }
+        }
+        return samples.height();
+    }
+
+    private static boolean isLevel(float[] matrix, float x, float y, float z) {
+        float rise = matrix[1] * x + matrix[5] * y + matrix[9] * z;
+        return rise * rise <= .045f * (x * x + y * y + z * z);
+    }
+
+    ForegroundMask foreground(float[] cameraToScan, SubjectTracker.Projection selected, float selectedY,
+                              float radius, float floor, float farDepth, SubjectAppearance appearance) {
         int width = dense.width;
         int height = dense.height;
         int[] depth = new int[width * height];
-        float meters = -localCenter[2];
-        if (meters < .15f) return ForegroundMask.around(width, height, depth, -1, -1, 0);
+        float meters = selected.meters();
         float scaleX = (float) reference[0] / width;
         float scaleY = (float) reference[1] / height;
-        int seedX = Math.round((principal[0] + focal[0] * localCenter[0] / meters) / scaleX);
-        int seedY = Math.round((principal[1] - focal[1] * localCenter[1] / meters) / scaleY);
-        if (seedX < 0 || seedX >= width || seedY < 0 || seedY >= height) {
-            return ForegroundMask.around(width, height, depth, -1, -1, 0);
-        }
+        int seedX = (int) (selected.u() * width);
+        int seedY = (int) (selected.v() * height);
 
         float limit = radius * radius;
         for (int y = 0; y < height; y++) {
@@ -146,14 +181,15 @@ final class DepthFrame {
                 float lx = cameraToScan[12] + d * (cameraToScan[0] * dx + cameraToScan[4] * dy - cameraToScan[8]);
                 float ly = cameraToScan[13] + d * (cameraToScan[1] * dx + cameraToScan[5] * dy - cameraToScan[9]);
                 float lz = cameraToScan[14] + d * (cameraToScan[2] * dx + cameraToScan[6] * dy - cameraToScan[10]);
-                if (ly >= floor && lx * lx + ly * ly + lz * lz <= limit
+                if (ly >= floor && Math.abs(ly - selectedY) <= radius && lx * lx + lz * lz <= limit
                         && appearance.includes(yuvAt((x + .5f) / width, (y + .5f) / height))) {
                     depth[y * width + x] = mm;
                 }
             }
         }
-        int search = Math.round(.35f * radius * focal[0] / (meters * scaleX));
-        return ForegroundMask.around(width, height, depth, seedX, seedY, Math.max(3, search));
+        int search = Math.round(.26f * radius * focal[0] / (meters * scaleX));
+        int behind = Math.round((meters + Math.min(.045f, radius * .24f)) * 1000);
+        return ForegroundMask.around(width, height, depth, seedX, seedY, Math.max(2, search), behind);
     }
 
     void integrate(SparseFusion fusion, Image rawDepth, Image rawConfidence, float[] cameraToScan,
@@ -162,7 +198,8 @@ final class DepthFrame {
         Plane confidence = new Plane(rawConfidence.getPlanes()[0]);
         fusion.beginFrame();
         integratePlane(fusion, cameraToScan, farDepth, raw, confidence, mask);
-        integratePlane(fusion, cameraToScan, farDepth, dense, null, mask);
+        // Smoothed depth can bridge the gap between an object and its support surface.
+        if (mask == null) integratePlane(fusion, cameraToScan, farDepth, dense, null, null);
     }
 
     private void integratePlane(SparseFusion fusion, float[] matrix, float farDepth,
@@ -185,7 +222,7 @@ final class DepthFrame {
                 float sampleWeight;
                 if (isRaw) {
                     int quality = confidence.byteAt(x, y);
-                    if (quality < 96) continue;
+                    if (quality < (mask == null ? 96 : 128)) continue;
                     sampleWeight = quality / 255f;
                 } else {
                     int edgeLimit = Math.max(28, millimeters / 28);
@@ -193,7 +230,7 @@ final class DepthFrame {
                             || Math.abs(plane.depth(x + 1, y) - millimeters) > edgeLimit
                             || Math.abs(plane.depth(x, y - 1) - millimeters) > edgeLimit
                             || Math.abs(plane.depth(x, y + 1) - millimeters) > edgeLimit) continue;
-                    sampleWeight = mask == null ? .20f : .13f;
+                    sampleWeight = .20f;
                 }
                 float dx = (x * scaleX - principal[0]) / focal[0];
                 float rx = matrix[0] * dx + matrix[4] * dy - matrix[8];

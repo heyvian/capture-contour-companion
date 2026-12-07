@@ -12,7 +12,7 @@ Contour is an Android 3D scanner prototype. It turns camera depth and color into
 
 Object mode tracks the selected subject during the scan. Turn on **Pause on blurry views** to have Contour check local sharpness before adding more depth. **Subject tracking** in Space mode is optional. The camera uses continuous autofocus in both modes.
 
-The scan pipeline uses ARCore camera poses, confidence-filtered raw depth, and lower-weight full depth to fill gaps. A sparse signed-distance field combines viewpoints and produces a colored surface. Sparse captures can export as point clouds. Object mode checks depth connectivity and color against the selected subject, clips a detected support plane, and requires repeated observations to form the preview. It uses 4 to 8 mm voxel spacing depending on the selected size. Space mode uses a 2.6 cm grid. These are grid resolutions. The depth sensor and capture conditions set the limit on actual detail.
+The scan pipeline combines ARCore camera poses and confidence-filtered raw depth in a sparse signed-distance field. Sparse captures can export as point clouds. Object mode uses full depth for subject selection and support surface detection and fuses repeated raw depth measurements for its preview. The capture bounds sit at the selected height. When Contour detects the table or floor below the subject, it removes depth on and below that surface. Object mode uses 4 to 8 mm voxel spacing depending on the selected size. Space mode also incorporates lower-weight full depth and uses a 2.6 cm grid. These are grid resolutions. The depth sensor and capture conditions set the limit on actual detail.
 
 ### Send a built-in camera scan to the PC
 

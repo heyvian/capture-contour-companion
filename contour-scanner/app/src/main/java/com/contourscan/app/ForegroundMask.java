@@ -13,14 +13,14 @@ final class ForegroundMask {
     }
 
     // Ineligible pixels must have depth zero. The remaining values are camera-axis millimeters.
-    static ForegroundMask around(int width, int height, int[] depth, int seedX, int seedY, int search) {
+    static ForegroundMask around(int width, int height, int[] depth, int seedX, int seedY, int search, int behind) {
         int[] connected = new int[depth.length];
         int start = -1;
         int closest = Integer.MAX_VALUE;
         for (int y = Math.max(0, seedY - search); y <= Math.min(height - 1, seedY + search); y++) {
             for (int x = Math.max(0, seedX - search); x <= Math.min(width - 1, seedX + search); x++) {
                 int index = y * width + x;
-                if (depth[index] == 0) continue;
+                if (depth[index] == 0 || depth[index] > behind) continue;
                 int dx = x - seedX;
                 int dy = y - seedY;
                 int distance = dx * dx + dy * dy;

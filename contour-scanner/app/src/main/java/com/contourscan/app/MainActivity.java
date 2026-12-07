@@ -3,6 +3,7 @@ package com.contourscan.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -10,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
@@ -22,14 +24,17 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.core.view.ViewCompat;
 import com.google.ar.core.ArCoreApk;
 import com.google.ar.core.CameraConfig;
 import com.google.ar.core.CameraConfigFilter;
@@ -40,6 +45,7 @@ import com.google.ar.core.exceptions.UnavailableException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.text.DateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.EnumSet;
 import java.util.List;
@@ -270,26 +276,91 @@ public final class MainActivity extends Activity {
 
     private void chooseMode() {
         if (checkingDevice || installRequested) return;
-        String[] options = new String[ScanMode.values().length];
-        for (ScanMode mode : ScanMode.values()) options[mode.ordinal()] = mode.title + "\n" + mode.description;
-        new AlertDialog.Builder(this).setTitle("What are you scanning?")
-                .setItems(options, (dialog, index) -> {
-                    ScanMode mode = ScanMode.values()[index];
-                    if (mode == ScanMode.OBJECT) chooseObjectSize();
-                    else checkDevice(mode);
-                })
-                .setNegativeButton("Cancel", null).show();
+        List<ScanChoice> options = new ArrayList<>();
+        for (ScanMode mode : ScanMode.values()) {
+            Runnable next = mode == ScanMode.OBJECT ? this::chooseObjectSize : () -> checkDevice(mode);
+            options.add(new ScanChoice(mode.title, mode.description, mode.icon, next));
+        }
+        showScanChoices("Choose scan mode", options, false);
     }
 
     private void chooseObjectSize() {
-        ObjectSize[] sizes = ObjectSize.values();
-        String[] options = new String[sizes.length];
-        for (int i = 0; i < sizes.length; i++) options[i] = sizes[i].label;
-        new AlertDialog.Builder(this).setTitle("How wide is the subject?")
-                .setItems(options, (dialog, index) -> {
-                    objectSize = sizes[index];
-                    checkDevice(ScanMode.OBJECT);
-                }).setNegativeButton("Cancel", null).show();
+        List<ScanChoice> options = new ArrayList<>();
+        for (ObjectSize size : ObjectSize.values()) {
+            options.add(new ScanChoice(size.width, size.description, 0, () -> {
+                objectSize = size;
+                checkDevice(ScanMode.OBJECT);
+            }));
+        }
+        showScanChoices("Object width", options, true);
+    }
+
+    private record ScanChoice(String title, String detail, int icon, Runnable select) {}
+
+    private void showScanChoices(String title, List<ScanChoice> options, boolean choosingSize) {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(!choosingSize);
+        if (choosingSize) dialog.setOnCancelListener(ignored -> chooseMode());
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackground(shape(BG, 24, BORDER));
+        scroll.setClipToOutline(true);
+        LinearLayout content = column();
+        content.setPadding(dp(16), dp(20), dp(16), dp(14));
+        scroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+        TextView heading = label(title, 23, TEXT, true);
+        ViewCompat.setAccessibilityHeading(heading, true);
+        heading.setPadding(dp(4), 0, dp(4), dp(7));
+        content.addView(heading);
+        for (ScanChoice choice : options) {
+            LinearLayout option = row();
+            option.setPadding(dp(12), dp(12), dp(12), dp(12));
+            option.setMinimumHeight(dp(62));
+            option.setBackground(ripple(PANEL, 14, BORDER));
+            if (choice.icon() != 0) {
+                ImageView icon = new ImageView(this);
+                icon.setImageResource(choice.icon());
+                icon.setColorFilter(ACCENT);
+                icon.setPadding(dp(8), dp(8), dp(8), dp(8));
+                icon.setBackground(shape(0xff293a2e, 10, 0));
+                LinearLayout.LayoutParams iconSize = new LinearLayout.LayoutParams(dp(38), dp(38));
+                iconSize.setMarginEnd(dp(12));
+                option.addView(icon, iconSize);
+            }
+            LinearLayout caption = column();
+            caption.addView(label(choice.title(), 16, TEXT, true));
+            add(caption, label(choice.detail(), 13, MUTED, false), 4, -2);
+            option.addView(caption, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView arrow = label("›", 23, ACCENT, false);
+            arrow.setPaddingRelative(dp(8), 0, 0, 0);
+            option.addView(arrow);
+            for (int i = 0; i < option.getChildCount(); i++) {
+                option.getChildAt(i).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            }
+            option.setContentDescription(choice.title() + ". " + choice.detail());
+            makeButton(option, () -> {
+                dialog.dismiss();
+                choice.select().run();
+            });
+            add(content, option, 8, -2);
+        }
+        TextView dismiss = action(choosingSize ? "Back" : "Cancel", false, dialog::cancel);
+        dismiss.setMinHeight(dp(48));
+        dismiss.setPadding(dp(16), dp(8), dp(16), dp(8));
+        LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(-2, -2);
+        footer.topMargin = dp(12);
+        footer.gravity = Gravity.END;
+        content.addView(dismiss, footer);
+
+        dialog.setContentView(scroll);
+        Window window = dialog.getWindow();
+        window.setTitle(title);
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.setDimAmount(.62f);
+        dialog.show();
+        int available = getResources().getConfiguration().screenWidthDp;
+        window.setLayout(dp(Math.min(440, available - 32)), WindowManager.LayoutParams.WRAP_CONTENT);
     }
 
     private void checkDevice(ScanMode mode) {
@@ -805,16 +876,20 @@ public final class MainActivity extends Activity {
         TextView button = label(text, primary ? 16 : 14, primary ? INK : TEXT, true);
         button.setGravity(Gravity.CENTER);
         button.setBackground(ripple(primary ? ACCENT : PANEL, 12, primary ? 0 : BORDER));
-        button.setFocusable(true);
-        button.setOnClickListener(view -> run.run());
-        button.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+        makeButton(button, run);
+        return button;
+    }
+
+    private void makeButton(View view, Runnable run) {
+        view.setFocusable(true);
+        view.setOnClickListener(ignored -> run.run());
+        view.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View host,
                     android.view.accessibility.AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(host, info);
                 info.setClassName("android.widget.Button");
             }
         });
-        return button;
     }
 
     private void setEnabled(View button, boolean enabled) {

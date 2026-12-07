@@ -102,8 +102,8 @@ final class CaptureView extends GLSurfaceView {
         private CameraFeed feed;
         private Anchor anchor;
         private Pose previousPose;
-        private float selectedHeight;
         private float floor = Float.NEGATIVE_INFINITY;
+        private boolean trackedSupport;
         private SparseFusion fusion;
         private SubjectAppearance appearance;
         private boolean recording;
@@ -260,7 +260,7 @@ final class CaptureView extends GLSurfaceView {
                 try (Image confidence = frame.acquireRawDepthConfidenceImage();
                      Image full = frame.acquireDepthImage16Bits();
                      Image color = photo == null ? frame.acquireCameraImage() : null) {
-                    integrate(cameraPose, new DepthFrame(frame, full, photo == null ? color : photo), depth, confidence);
+                    integrate(cameraPose, new DepthFrame(frame, full, photo == null ? color : photo), depth, confidence, null);
                 }
             } catch (NotYetAvailableException waitingForDepth) {
                 if (frames == 0) {
@@ -325,7 +325,7 @@ final class CaptureView extends GLSurfaceView {
 
                 try (Image depth = frame.acquireRawDepthImage16Bits();
                      Image confidence = frame.acquireRawDepthConfidenceImage()) {
-                    if (depth.getTimestamp() != rawTimestamp) integrate(cameraPose, data, depth, confidence);
+                    if (depth.getTimestamp() != rawTimestamp) integrate(cameraPose, data, depth, confidence, at);
                 } catch (NotYetAvailableException waitingForRawDepth) {
                     // A sharp camera view can arrive before a new depth measurement.
                 }
@@ -346,14 +346,16 @@ final class CaptureView extends GLSurfaceView {
             return quality == FocusQuality.Result.SHARP || mode == ScanMode.OBJECT && quality == FocusQuality.Result.LOW_DETAIL;
         }
 
-        private void integrate(Pose cameraPose, DepthFrame data, Image depth, Image confidence) {
+        private void integrate(Pose cameraPose, DepthFrame data, Image depth, Image confidence,
+                               SubjectTracker.Projection selected) {
             if (anchor == null && !anchorScan(cameraPose)) return;
             anchor.getPose().inverse().compose(cameraPose).toMatrix(cameraToScan, 0);
             ForegroundMask mask = null;
             if (mode == ScanMode.OBJECT) {
-                findSupportPlane();
-                float[] center = cameraPose.inverse().transformPoint(anchor.getPose().getTranslation());
-                mask = data.foreground(cameraToScan, center, objectSize.radius, floor, mode.farDepth, appearance);
+                float[] tap = subject.translation();
+                findSupportPlane(tap, data);
+                mask = data.foreground(cameraToScan, selected, tap[1] - anchor.getPose().ty(),
+                        objectSize.radius, floor, mode.farDepth, appearance);
             }
             data.integrate(fusion, depth, confidence, cameraToScan, mode.farDepth, mask);
             rawTimestamp = depth.getTimestamp();
@@ -380,38 +382,34 @@ final class CaptureView extends GLSurfaceView {
                 return true;
             }
 
-            float[] point = pose.inverse().transformPoint(subject.translation());
-            if (point == null || point[2] >= -.15f) {
-                updateStatus("Finding the subject", "Keep the tapped surface in view and move slightly to the side.");
-                return false;
-            }
-            selectedHeight = pose.transformPoint(point)[1];
-            // Center the crop slightly behind the visible surface so it includes the back of the object.
-            float factor = 1 + Math.min(objectSize.radius * .65f, .24f) / -point[2];
-            for (int axis = 0; axis < 3; axis++) point[axis] *= factor;
-            anchor = session.createAnchor(Pose.makeTranslation(pose.transformPoint(point)));
+            float[] center = ObjectDepth.captureCenter(subject.translation(), pose.getTranslation(), objectSize.radius);
+            anchor = session.createAnchor(Pose.makeTranslation(center));
             fusion = new SparseFusion(objectSize.voxel, objectSize.radius, true);
             return true;
         }
 
-        private void findSupportPlane() {
-            if (Float.isFinite(floor)) return;
+        private void findSupportPlane(float[] tap, DepthFrame data) {
+            if (trackedSupport) return;
             Pose center = anchor.getPose();
             float candidate = Float.NEGATIVE_INFINITY;
             for (Plane plane : session.getAllTrackables(Plane.class)) {
                 if (plane.getTrackingState() != TrackingState.TRACKING || plane.getSubsumedBy() != null
                         || plane.getType() != Plane.Type.HORIZONTAL_UPWARD_FACING) continue;
                 float y = plane.getCenterPose().ty();
-                float belowSelection = selectedHeight - y;
-                if (belowSelection < .045f || belowSelection > 1.1f * objectSize.radius) continue;
-                if (plane.isPoseInPolygon(Pose.makeTranslation(center.tx(), y, center.tz()))) {
-                    candidate = Math.max(candidate, y - center.ty() + .012f);
+                if (!ObjectDepth.plausibleSupport(tap[1] - y, objectSize.radius)) continue;
+                if (plane.isPoseInPolygon(Pose.makeTranslation(tap[0], y, tap[2]))
+                        || plane.isPoseInPolygon(Pose.makeTranslation(center.tx(), y, center.tz()))) {
+                    candidate = Math.max(candidate, y - center.ty());
                 }
             }
             if (Float.isFinite(candidate)) {
-                floor = candidate;
-                fusion.cutFloor(floor);
+                trackedSupport = true;
+            } else if (!Float.isFinite(floor)) {
+                candidate = data.supportHeight(cameraToScan, tap[1] - center.ty(), objectSize.radius);
             }
+            if (!Float.isFinite(candidate)) return;
+            floor = Math.max(floor, candidate + ObjectDepth.SUPPORT_CLEARANCE);
+            fusion.cutFloor(floor);
         }
 
         private void showMarker(Marker marker, long time) {
