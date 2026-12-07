@@ -88,6 +88,7 @@ func (d *dashboard) handlers() http.Handler {
 	mux.HandleFunc("POST /partner", d.partner)
 	mux.HandleFunc("POST /unpartner", d.unpartner)
 	mux.HandleFunc("POST /delete", d.delete)
+	mux.HandleFunc("POST /reprocess", d.reprocess)
 	mux.HandleFunc("GET /log/{id}", d.jobFile("colmap.log", "text/plain; charset=utf-8"))
 	mux.HandleFunc("GET /result/{id}", d.jobFile("result.ply", "application/octet-stream"))
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) {
@@ -312,6 +313,15 @@ func (d *dashboard) unpartner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.reply(w, r, "Split partner disconnected.")
+}
+
+func (d *dashboard) reprocess(w http.ResponseWriter, r *http.Request) {
+	_, _, err := d.p.s.reprocess(r.FormValue("id"), "", r.FormValue("quality"), "")
+	if err != nil {
+		d.reply(w, r, err.Error())
+		return
+	}
+	d.reply(w, r, "Higher-quality scan queued from the original photos.")
 }
 
 func (d *dashboard) delete(w http.ResponseWriter, r *http.Request) {

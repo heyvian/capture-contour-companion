@@ -31,33 +31,33 @@ final class RemoteStore {
     private final File directory;
     private final SharedPreferences prefs;
 
-    record Completed(PcClient.Pc pc, String job, int photos, long created) {
+    record Completed(PcClient.Pc pc, String job, int photos, long created, String title, String quality) {
         String localId() {
             return UUID.nameUUIDFromBytes(("contour-pc/" + pc.id() + "/" + job)
                     .getBytes(StandardCharsets.UTF_8)).toString();
         }
 
         String name() {
-            return pc.name() + " photo scan";
+            return title.isEmpty() ? pc.name() + " photo scan" : title;
         }
     }
 
     record Transfer(String id, int schedule, long created, int photos, String target, String quality,
-                    boolean split, boolean wifi, String state, String detail) {
+                    boolean split, boolean wifi, String state, String detail, String title) {
         JSONObject json() throws JSONException {
             return new JSONObject().put("id", id).put("schedule", schedule).put("created", created)
                     .put("photos", photos).put("target", target).put("quality", quality).put("split", split)
-                    .put("wifi", wifi).put("state", state).put("detail", detail);
+                    .put("wifi", wifi).put("state", state).put("detail", detail).put("title", title);
         }
 
         static Transfer parse(JSONObject v) throws JSONException {
             return new Transfer(v.getString("id"), v.getInt("schedule"), v.getLong("created"),
                     v.getInt("photos"), v.getString("target"), v.getString("quality"), v.getBoolean("split"),
-                    v.getBoolean("wifi"), v.getString("state"), v.getString("detail"));
+                    v.getBoolean("wifi"), v.getString("state"), v.getString("detail"), v.optString("title"));
         }
 
         Transfer update(String target, String state, String detail) {
-            return new Transfer(id, schedule, created, photos, target, quality, split, wifi, state, detail);
+            return new Transfer(id, schedule, created, photos, target, quality, split, wifi, state, detail, title);
         }
 
         boolean pending() {
@@ -69,6 +69,14 @@ final class RemoteStore {
         this.context = context.getApplicationContext();
         directory = new File(context.getNoBackupFilesDir(), "pc-uploads");
         prefs = context.getSharedPreferences("companion", Context.MODE_PRIVATE);
+    }
+
+    String scanTitle(String id, String fallback) {
+        return prefs.getString("title." + id, fallback);
+    }
+
+    void setScanTitle(String id, String title) {
+        prefs.edit().putString("title." + id, title).apply();
     }
 
     List<PcClient.Pc> pcs() {
@@ -113,7 +121,7 @@ final class RemoteStore {
                 for (PcClient.Result result : results) {
                     if (!result.state().equals("done")) continue;
                     completed.put(new JSONObject().put("job", result.id()).put("photos", result.photos())
-                            .put("created", result.created()));
+                            .put("created", result.created()).put("title", result.title()).put("quality", result.quality()));
                 }
                 String key = "results." + pc.id();
                 String value = completed.toString();
@@ -132,7 +140,7 @@ final class RemoteStore {
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject item = items.getJSONObject(i);
                         scans.add(new Completed(pc, item.getString("job"), item.getInt("photos"),
-                                item.optLong("created")));
+                                item.optLong("created"), item.optString("title"), item.optString("quality")));
                     }
                 } catch (JSONException ignored) {
                 }
@@ -178,17 +186,17 @@ final class RemoteStore {
         }
     }
 
-    Transfer stage(List<Uri> photos, String target, String quality, boolean split, boolean wifi)
+    Transfer stage(List<Uri> photos, String target, String quality, boolean split, boolean wifi, String title)
             throws IOException {
         return stagePhotos(photos.size(), index -> context.getContentResolver().openInputStream(photos.get(index)),
-                target, quality, split, wifi);
+                target, quality, split, wifi, title);
     }
 
-    Transfer stageCaptured(PhotoDraft draft, String target, String quality, boolean split, boolean wifi)
+    Transfer stageCaptured(PhotoDraft draft, String target, String quality, boolean split, boolean wifi, String title)
             throws IOException {
         List<File> photos = draft.photos();
         return stagePhotos(photos.size(), index -> new FileInputStream(photos.get(index)),
-                target, quality, split, wifi);
+                target, quality, split, wifi, title);
     }
 
     @FunctionalInterface
@@ -197,7 +205,7 @@ final class RemoteStore {
     }
 
     private Transfer stagePhotos(int count, PhotoSource source, String target, String quality, boolean split,
-                                 boolean wifi) throws IOException {
+                                 boolean wifi, String title) throws IOException {
         if (count < PcClient.MIN_PHOTOS || count > PcClient.MAX_PHOTOS) {
             throw new IOException("Choose between 12 and 250 JPEG photos.");
         }
@@ -228,7 +236,7 @@ final class RemoteStore {
                 int number = prefs.getInt("next-job", 6100);
                 if (!prefs.edit().putInt("next-job", number + 1).commit()) throw new IOException("Could not reserve an upload.");
                 Transfer staged = new Transfer(id, number, System.currentTimeMillis(), count,
-                        target, quality, split, wifi, "waiting", "");
+                        target, quality, split, wifi, "waiting", "", title);
                 save(staged);
                 return staged;
             }

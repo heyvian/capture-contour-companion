@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type pairing struct {
@@ -42,6 +43,8 @@ type identity struct {
 	Partner        string   `json:"partner,omitempty"`
 	MediumSeconds  float64  `json:"mediumSeconds,omitempty"`
 	HighSeconds    float64  `json:"highSeconds,omitempty"`
+	ExtremeSeconds float64  `json:"extremeSeconds,omitempty"`
+	Extreme        bool     `json:"extreme"`
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
 	Ready          bool     `json:"ready"`
@@ -111,6 +114,7 @@ func (p *peer) handlers() http.Handler {
 	mux.HandleFunc("GET /api/v1/status", p.auth("", p.status))
 	mux.HandleFunc("GET /api/v1/jobs", p.auth("phone", p.list))
 	mux.HandleFunc("POST /api/v1/jobs", p.auth("phone", p.submit))
+	mux.HandleFunc("POST /api/v1/jobs/{id}/reprocess", p.auth("phone", p.reprocess))
 	mux.HandleFunc("GET /api/v1/jobs/{id}/result", p.auth("phone", p.result))
 	mux.HandleFunc("POST /api/v1/depth", p.auth("pc", p.submitDepth))
 	mux.HandleFunc("GET /api/v1/depth/{id}", p.auth("pc", p.depthStatus))
@@ -220,11 +224,11 @@ func (p *peer) auth(role string, handler func(http.ResponseWriter, *http.Request
 func (p *peer) identityLocked() identity {
 	s := p.s.state
 	result := identity{ID: s.ID, Name: s.Name, Ready: s.Engine != "" && !p.s.installingDriver,
-		DriverUpdating: p.s.installingDriver, Hardware: p.hardware}
+		DriverUpdating: p.s.installingDriver, Hardware: p.hardware, Extreme: true}
 	if s.Partner != nil {
 		result.Partner = s.Partner.ID
 	}
-	var medium, high int
+	var medium, high, extreme int
 	for _, task := range s.Jobs {
 		switch task.Status {
 		case "processing":
@@ -233,10 +237,14 @@ func (p *peer) identityLocked() identity {
 			result.Queued++
 		}
 		if task.Status == "done" && task.Kind == "scan" && task.Mode == "single" && task.Seconds > 0 && task.Photos > 0 {
-			if task.Quality == "high" {
+			switch task.Quality {
+			case "extreme":
+				result.ExtremeSeconds += task.Seconds / float64(task.Photos)
+				extreme++
+			case "high":
 				result.HighSeconds += task.Seconds / float64(task.Photos)
 				high++
-			} else {
+			case "medium":
 				result.MediumSeconds += task.Seconds / float64(task.Photos)
 				medium++
 			}
@@ -247,6 +255,9 @@ func (p *peer) identityLocked() identity {
 	}
 	if high > 0 {
 		result.HighSeconds /= float64(high)
+	}
+	if extreme > 0 {
+		result.ExtremeSeconds /= float64(extreme)
 	}
 	return result
 }
@@ -282,8 +293,17 @@ func (p *peer) submit(w http.ResponseWriter, r *http.Request, d device) {
 		problem(w, 400, "Invalid processing mode.")
 		return
 	}
-	if !uploadPattern.MatchString(upload) || (quality != "medium" && quality != "high") {
+	if !uploadPattern.MatchString(upload) || qualityRank(quality) == 0 {
 		problem(w, 400, "Invalid upload ID or quality setting.")
+		return
+	}
+	if quality == "extreme" && mode == "split" {
+		problem(w, 400, "Maximum detail uses one PC.")
+		return
+	}
+	title, err := scanTitle(r)
+	if err != nil {
+		problem(w, 400, err.Error())
 		return
 	}
 	if r.Header.Get("Content-Type") != "application/zip" {
@@ -344,7 +364,7 @@ func (p *peer) submit(w http.ResponseWriter, r *http.Request, d device) {
 			return
 		}
 	}
-	task := job{ID: newKey(16), Owner: d.ID, Upload: upload, Quality: quality, Status: "queued", Photos: count, Created: time.Now().UTC(), Kind: "scan", Mode: mode}
+	task := job{ID: newKey(16), Owner: d.ID, Upload: upload, Title: title, Quality: quality, Status: "queued", Photos: count, Created: time.Now().UTC(), Kind: "scan", Mode: mode}
 	dir := p.s.jobDir(task.ID)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		problem(w, 500, "Could not create job.")
@@ -362,6 +382,32 @@ func (p *peer) submit(w http.ResponseWriter, r *http.Request, d device) {
 	}
 	p.s.wakeWorker()
 	jsonReply(w, 201, task)
+}
+
+func scanTitle(r *http.Request) (string, error) {
+	value := r.Header.Get("X-Contour-Title")
+	if len(value) > 512 {
+		return "", errors.New("Scan title is too long.")
+	}
+	title, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil || !utf8.Valid(title) {
+		return "", errors.New("Scan title is invalid.")
+	}
+	return cleanName(string(title), ""), nil
+}
+
+func (p *peer) reprocess(w http.ResponseWriter, r *http.Request, d device) {
+	title, err := scanTitle(r)
+	if err != nil {
+		problem(w, 400, err.Error())
+		return
+	}
+	task, status, err := p.s.reprocess(r.PathValue("id"), d.ID, r.Header.Get("X-Contour-Quality"), title)
+	if err != nil {
+		problem(w, status, err.Error())
+		return
+	}
+	jsonReply(w, status, task)
 }
 
 func (p *peer) result(w http.ResponseWriter, r *http.Request, d device) {

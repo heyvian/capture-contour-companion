@@ -131,10 +131,13 @@
   <div class="section-title"><h2>Scan queue</h2><a href="{{.Base}}">Refresh</a></div>
   {{if .Jobs}}
   <ul class="jobs">{{range .Jobs}}<li>
-    <div><strong>{{if eq .Kind "depth"}}Partner depth job{{else}}{{.Photos}} photos{{end}}</strong><small>{{.Quality}} quality · {{.Status}}{{if .ResultKind}} · {{.ResultKind}}{{end}}</small>
+    <div><strong>{{if eq .Kind "depth"}}Partner depth job{{else if .Title}}{{.Title}}{{else}}{{.Photos}} photos{{end}}</strong><small>{{if .Title}}{{.Photos}} photos · {{end}}{{if eq .Quality "extreme"}}Maximum detail{{else if eq .Quality "high"}}High detail{{else}}Balanced{{end}} · {{.Status}}{{if .ResultKind}} · {{.ResultKind}}{{end}}</small>
     {{if .Message}}<small>{{.Message}}</small>{{end}}</div>
     <div class="actions">
-      {{if eq .Status "done"}}{{if ne .Kind "depth"}}<a href="{{$.Base}}result/{{.ID}}">Download PLY</a>{{end}}{{end}}
+      {{if and (eq .Status "done") (ne .Kind "depth")}}
+      <a href="{{$.Base}}result/{{.ID}}">Download PLY</a>
+      {{if ne .Quality "extreme"}}<form action="{{$.Base}}reprocess" method="post" data-confirm="Queue a new Maximum detail result from the original photos?"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="quality" value="extreme"><button class="quiet">Reprocess at maximum detail</button></form>{{end}}
+      {{end}}
       {{if or (eq .Status "failed") (eq .Status "processing")}}<a href="{{$.Base}}log/{{.ID}}">Job log</a>{{end}}
       {{if ne .Status "processing"}}<form action="{{$.Base}}delete" method="post" data-confirm="Delete this job and its files?"><input type="hidden" name="id" value="{{.ID}}"><button class="quiet">Delete</button></form>{{end}}
     </div>

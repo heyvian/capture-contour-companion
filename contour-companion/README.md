@@ -19,6 +19,8 @@ Driver download and installation progress appear under **Software updates**. Whi
 
 Take 12–250 overlapping JPEGs of a still subject. In **PC processing**, tap **Choose JPEGs**, select a quality, then choose **Suggested PC** or a specific machine. Contour factors in queue depth, GPU, VRAM, CPU threads and past scan times when available. **Wait for Wi-Fi** stages the photos on the phone and lets Android schedule transfer on a Wi-Fi connection. The choice applies to each new upload. With the switch enabled, model downloads also use Wi-Fi.
 
+Choose **Maximum detail** for COLMAP's Extreme preset on a single PC. Use **Reprocess at maximum detail** in the scan queue to create an additional result from a completed job's original photos. Keep the job and its input archive on the PC to reprocess it.
+
 Companion stores received photos locally. When a job is ready, save its PLY from the phone or Windows dashboard. Photogrammetry results have relative scale unless calibrated separately. Surfaces may include holes and a sparse result can be a point cloud. Contour’s original on-device depth mode remains available.
 
 ## Split a large scan

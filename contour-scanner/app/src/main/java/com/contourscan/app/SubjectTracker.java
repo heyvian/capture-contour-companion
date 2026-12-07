@@ -3,7 +3,10 @@ package com.contourscan.app;
 import com.google.ar.core.Anchor;
 import com.google.ar.core.CameraIntrinsics;
 import com.google.ar.core.Coordinates2d;
+import com.google.ar.core.DepthPoint;
 import com.google.ar.core.Frame;
+import com.google.ar.core.HitResult;
+import com.google.ar.core.Point;
 import com.google.ar.core.Pose;
 import com.google.ar.core.Session;
 import com.google.ar.core.TrackingState;
@@ -53,6 +56,24 @@ final class SubjectTracker {
         if (point == null) return false;
         float[] world = cameraPose.transformPoint(point);
         anchor = session.createAnchor(Pose.makeTranslation(world));
+        pending = null;
+        return true;
+    }
+
+    boolean acquirePhotoTarget(Frame frame, int width, int height) {
+        if (pending == null) return anchor != null;
+        HitResult feature = null;
+        for (HitResult hit : frame.hitTest(pending.x() * width, pending.y() * height)) {
+            if (hit.getDistance() < .15f || hit.getTrackable().getTrackingState() != TrackingState.TRACKING) continue;
+            if (hit.getTrackable() instanceof DepthPoint) {
+                anchor = hit.createAnchor();
+                pending = null;
+                return true;
+            }
+            if (feature == null && hit.getTrackable() instanceof Point) feature = hit;
+        }
+        if (feature == null) return false;
+        anchor = feature.createAnchor();
         pending = null;
         return true;
     }

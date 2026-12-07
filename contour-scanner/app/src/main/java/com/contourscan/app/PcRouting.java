@@ -51,7 +51,7 @@ final class PcRouting {
     static PcClient.Status best(Map<String, PcClient.Status> live, String quality, boolean split) {
         PcClient.Status best = null;
         for (PcClient.Status candidate : live.values()) {
-            if (!candidate.ready() || split && !splitAvailable(candidate, live)) continue;
+            if (!candidate.ready() || !candidate.supports(quality) || split && !splitAvailable(candidate, live)) continue;
             if (best == null || compare(candidate, best, quality) < 0) best = candidate;
         }
         return best;

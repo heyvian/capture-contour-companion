@@ -83,6 +83,7 @@ public final class MainActivity extends Activity {
     private LinearLayout scanLibrary;
     private List<RemoteStore.Completed> completed = List.of();
     private boolean checkingPcScans;
+    private boolean reprocessing;
     private PcClient.Cancel pcDownload;
     private GLSurfaceView surface;
     private Session arSession;
@@ -263,14 +264,28 @@ public final class MainActivity extends Activity {
             savedIds.add(entry.id());
             String date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
                     .format(new Date(entry.time()));
-            addScanCard(entry.name(), date, () -> openEntry(entry.id()));
+            addScanCard(remote.scanTitle(entry.id(), entry.name()), qualityPrefix(pcScan(entry.id())) + date,
+                    () -> openEntry(entry.id()));
         }
         for (RemoteStore.Completed scan : completed) {
             if (savedIds.contains(scan.localId())) continue;
             String date = scan.created() > 0 ? " · " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
                     .format(new Date(scan.created())) : "";
-            addScanCard(scan.name(), scan.photos() + " photos" + date + " · Download to view", () -> openPcScan(scan));
+            addScanCard(remote.scanTitle(scan.localId(), scan.name()),
+                    qualityPrefix(scan) + scan.photos() + " photos" + date + " · Download to view", () -> openPcScan(scan));
         }
+    }
+
+    private RemoteStore.Completed pcScan(String localId) {
+        for (RemoteStore.Completed scan : completed) {
+            if (scan.localId().equals(localId)) return scan;
+        }
+        return null;
+    }
+
+    private static String qualityPrefix(RemoteStore.Completed scan) {
+        ScanQuality quality = scan == null ? null : ScanQuality.fromKey(scan.quality());
+        return quality == null ? "" : quality.label + " · ";
     }
 
     private void addScanCard(String title, String subtitle, Runnable open) {
@@ -473,7 +488,8 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 Config config = new Config(session);
-                config.setDepthMode(mode == ScanMode.PHOTO ? Config.DepthMode.DISABLED : Config.DepthMode.AUTOMATIC);
+                config.setDepthMode(session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+                        ? Config.DepthMode.AUTOMATIC : Config.DepthMode.DISABLED);
                 config.setFocusMode(Config.FocusMode.AUTO);
                 config.setPlaneFindingMode(mode == ScanMode.OBJECT ? Config.PlaneFindingMode.HORIZONTAL
                         : Config.PlaneFindingMode.DISABLED);
@@ -587,6 +603,8 @@ public final class MainActivity extends Activity {
         if (mode == ScanMode.OBJECT) {
             guide.setTracking(true);
             subjectTracking.setText("Pause on blurry views");
+        } else if (mode == ScanMode.PHOTO) {
+            subjectTracking.setText("Track selected focus area");
         } else {
             subjectTracking.setText(R.string.subject_tracking);
         }
@@ -596,7 +614,7 @@ public final class MainActivity extends Activity {
             if (mode != ScanMode.OBJECT) guide.setTracking(enabled);
             current[0].setSubjectTracking(enabled);
         });
-        if (mode != ScanMode.PHOTO) add(panel, subjectTracking, 4, 48);
+        add(panel, subjectTracking, 4, 48);
         captureButton = action("Start scan", true, () -> {
             if (!startedCapture) {
                 startedCapture = true;
@@ -805,7 +823,7 @@ public final class MainActivity extends Activity {
         root.removeAllViews();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         reviewMesh = mesh;
-        reviewName = name;
+        reviewName = entry == null ? name : remote.scanTitle(entry.id(), name);
         reviewEntry = entry;
 
         LinearLayout page = column();
@@ -814,12 +832,15 @@ public final class MainActivity extends Activity {
         LinearLayout header = row();
         header.addView(action("Back", false, this::showHome),
                 new LinearLayout.LayoutParams(dp(70), dp(48)));
-        TextView title = label(name, 21, TEXT, true);
+        TextView title = label(reviewName, 21, TEXT, true);
+        title.setMaxLines(2);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(dp(9), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         if (entry != null) {
-            header.addView(action("Delete", false, this::confirmDelete),
-                    new LinearLayout.LayoutParams(dp(75), dp(48)));
+            TextView options = action("⋮", false, () -> scanOptions(entry, title));
+            options.setContentDescription("Scan options");
+            header.addView(options, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
         page.addView(header);
 
@@ -855,7 +876,83 @@ public final class MainActivity extends Activity {
     private void reviewCameraPhotos(PhotoDraft draft) {
         Intent intent = new Intent(this, CompanionActivity.class);
         if (draft != null) intent.putExtra(CompanionActivity.EXTRA_CAMERA_DRAFT, draft.id());
+        if (reviewMesh != null) intent.putExtra(Intent.EXTRA_TITLE, reviewName);
         startActivity(intent);
+    }
+
+    private void scanOptions(ScanStore.Entry entry, TextView title) {
+        RemoteStore.Completed pc = pcScan(entry.id());
+        List<String> options = new ArrayList<>();
+        options.add("Rename scan");
+        if (pc != null && !ScanQuality.MAXIMUM.key.equals(pc.quality())) options.add("Reprocess at higher quality");
+        options.add("Delete");
+        new AlertDialog.Builder(this).setTitle("Scan options")
+                .setItems(options.toArray(new String[0]), (dialog, index) -> {
+                    switch (options.get(index)) {
+                        case "Rename scan" -> renameScan(entry.id(), title);
+                        case "Reprocess at higher quality" -> chooseReprocessQuality(pc);
+                        case "Delete" -> confirmDelete();
+                    }
+                }).show();
+    }
+
+    private void renameScan(String id, TextView title) {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
+        input.setText(reviewName);
+        input.selectAll();
+        new AlertDialog.Builder(this).setTitle("Scan title").setView(input)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (dialog, button) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) {
+                        toast("Enter a scan title.");
+                        return;
+                    }
+                    remote.setScanTitle(id, name);
+                    reviewName = name;
+                    title.setText(name);
+                }).show();
+    }
+
+    private void chooseReprocessQuality(RemoteStore.Completed scan) {
+        if (reprocessing) return;
+        ScanQuality original = ScanQuality.fromKey(scan.quality());
+        ScanQuality[] choices = original == ScanQuality.BALANCED
+                ? new ScanQuality[]{ScanQuality.HIGH, ScanQuality.MAXIMUM}
+                : new ScanQuality[]{ScanQuality.MAXIMUM};
+        String[] labels = java.util.Arrays.stream(choices).map(quality -> quality.label).toArray(String[]::new);
+        new AlertDialog.Builder(this).setTitle("Reprocess a copy")
+                .setItems(labels, (dialog, index) -> reprocessScan(scan, choices[index])).show();
+    }
+
+    private void reprocessScan(RemoteStore.Completed scan, ScanQuality quality) {
+        var network = PcRouting.network(this, remote.wifiOnly(), null);
+        if (network == null) {
+            toast(remote.wifiOnly() ? "Connect to Wi-Fi to reprocess this scan." : "Connect to a network to reprocess.");
+            return;
+        }
+        reprocessing = true;
+        String title = remote.scanTitle(scan.localId(), scan.title());
+        pcLookup.execute(() -> {
+            try {
+                if (!PcClient.status(scan.pc(), network).extreme()) {
+                    throw new IOException("Update Companion on " + scan.pc().name() + " to reprocess this scan.");
+                }
+                PcClient.Result result = PcClient.reprocess(scan.pc(), network, scan.job(), quality, title);
+                ui.post(() -> {
+                    reprocessing = false;
+                    if (!isDestroyed()) toast(result.state().equals("done") ? "This quality is already in Your scans."
+                            : quality.label + " copy queued on " + scan.pc().name() + ".");
+                });
+            } catch (IOException error) {
+                ui.post(() -> {
+                    reprocessing = false;
+                    if (!isDestroyed()) message("Couldn’t reprocess the scan", error.getMessage());
+                });
+            }
+        });
     }
 
     private void confirmDelete() {

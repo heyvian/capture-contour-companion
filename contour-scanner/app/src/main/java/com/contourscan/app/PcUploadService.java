@@ -143,6 +143,8 @@ public final class PcUploadService extends JobService {
                 if (best == null) {
                     note(store, transfer.update("", "waiting", live.isEmpty()
                             ? "No paired PC reachable. Check Companion and Tailscale, then retry."
+                            : ScanQuality.MAXIMUM.key.equals(transfer.quality())
+                            ? "Waiting for an updated PC with COLMAP ready for Maximum detail."
                             : "A paired PC is online. Waiting for COLMAP to be ready."), cancel);
                     return true;
                 }
@@ -157,11 +159,21 @@ public final class PcUploadService extends JobService {
             if (transfer.wifi()) {
                 cancel.requireRoute(() -> network.equals(PcRouting.network(context, true, scheduled)));
             }
+            if (ScanQuality.MAXIMUM.key.equals(transfer.quality())
+                    && !PcClient.status(pc, network).supports(transfer.quality())) {
+                note(store, transfer.update(target, "waiting", "Update " + pc.name() + " to use Maximum detail."), cancel);
+                return true;
+            }
             transfer = transfer.update(target, "sending", "Sending photos to " + pc.name());
             if (!store.updatePending(transfer)) return false;
-            PcClient.upload(pc, network, store.archive(transfer.id()), transfer, cancel);
+            PcClient.Result result = PcClient.upload(pc, network, store.archive(transfer.id()), transfer, cancel);
             cancel.check();
             if (store.updatePending(transfer.update(target, "sent", "Sent to " + pc.name()))) {
+                if (result.title().isEmpty() && !transfer.title().isEmpty()) {
+                    var scan = new RemoteStore.Completed(pc, result.id(), result.photos(), result.created(),
+                            result.title(), result.quality());
+                    store.setScanTitle(scan.localId(), transfer.title());
+                }
                 store.archive(transfer.id()).delete();
             }
             return false;

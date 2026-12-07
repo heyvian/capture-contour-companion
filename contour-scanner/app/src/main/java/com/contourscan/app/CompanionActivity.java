@@ -76,6 +76,7 @@ public final class CompanionActivity extends Activity {
     private Switch split;
     private Spinner picker;
     private Spinner qualityPicker;
+    private EditText scanTitle;
     private Button submit;
     private List<PcClient.Pc> pcs = Collections.emptyList();
     private String selected = "";
@@ -150,6 +151,12 @@ public final class CompanionActivity extends Activity {
         add(form, button("Saved camera scans", false, this::chooseCameraDraft), 4);
         photoCount = text("", 13, MUTED, false);
         add(form, photoCount, 5);
+        scanTitle = new EditText(this);
+        scanTitle.setHint("Scan title (optional)");
+        scanTitle.setSingleLine(true);
+        scanTitle.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
+        scanTitle.setText(saved == null ? getIntent().getStringExtra(Intent.EXTRA_TITLE) : saved.getString("scanTitle"));
+        add(form, scanTitle, 5);
         add(form, text("Processing PC", 14, TEXT, true), 10);
         picker = new Spinner(this);
         form.addView(picker, new LinearLayout.LayoutParams(-1, dp(48)));
@@ -162,7 +169,9 @@ public final class CompanionActivity extends Activity {
         });
         add(form, text("Quality", 14, TEXT, true), 5);
         qualityPicker = new Spinner(this);
-        qualityPicker.setAdapter(adapter(Arrays.asList("Balanced", "High detail")));
+        List<String> qualities = new ArrayList<>();
+        for (ScanQuality quality : ScanQuality.values()) qualities.add(quality.label);
+        qualityPicker.setAdapter(adapter(qualities));
         qualityPicker.setSelection(saved != null ? saved.getInt("quality", 0) : draft == null ? 0 : 1);
         form.addView(qualityPicker, new LinearLayout.LayoutParams(-1, dp(48)));
         qualityPicker.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -224,6 +233,7 @@ public final class CompanionActivity extends Activity {
         out.putString("savePC", savePC);
         out.putString("saveID", saveID);
         out.putInt("quality", qualityPicker.getSelectedItemPosition());
+        out.putString("scanTitle", scanTitle.getText().toString());
         if (draft != null) out.putString(EXTRA_CAMERA_DRAFT, draft.id());
     }
 
@@ -323,7 +333,7 @@ public final class CompanionActivity extends Activity {
         for (int i = 0; i < Math.min(10, transfers.size()); i++) {
             var transfer = transfers.get(i);
             LinearLayout card = card();
-            add(card, text(transfer.photos() + " photos", 15, TEXT, true), 0);
+            add(card, text(transfer.title().isEmpty() ? transfer.photos() + " photos" : transfer.title(), 15, TEXT, true), 0);
             String note = transfer.detail();
             boolean sending = PcUploadService.isSending(transfer);
             if (transfer.pending()) {
@@ -347,14 +357,21 @@ public final class CompanionActivity extends Activity {
             for (var result : owner.getValue().subList(0, Math.min(8, owner.getValue().size()))) {
                 shown = true;
                 LinearLayout card = card();
-                add(card, text(owner.getKey().name() + " · " + result.photos() + " photos", 15, TEXT, true), 0);
+                String info = owner.getKey().name() + " · " + result.photos() + " photos";
+                var scan = new RemoteStore.Completed(owner.getKey(), result.id(), result.photos(), result.created(),
+                        result.title(), result.quality());
+                String title = store.scanTitle(scan.localId(), result.title());
+                add(card, text(title.isEmpty() ? info : title, 15, TEXT, true), 0);
+                if (!title.isEmpty()) add(card, text(info, 13, MUTED, false), 3);
+                ScanQuality quality = ScanQuality.fromKey(result.quality());
                 String state = switch (result.state()) {
                     case "done" -> "Ready";
                     case "processing" -> "Processing";
                     case "failed" -> "Failed";
                     default -> "Queued";
                 };
-                add(card, text(state + (result.kind().isEmpty() ? "" : " · " + result.kind()), 13, ACCENT, false), 3);
+                add(card, text(state + (quality == null ? "" : " · " + quality.label)
+                        + (result.kind().isEmpty() ? "" : " · " + result.kind()), 13, ACCENT, false), 3);
                 if (!result.message().isEmpty()) add(card, text(result.message(), 13, MUTED, false), 3);
                 if (result.state().equals("done")) {
                     add(card, button("Save PLY", false, () -> chooseDestination(owner.getKey(), result)), 5);
@@ -374,17 +391,22 @@ public final class CompanionActivity extends Activity {
                 + (count < PcClient.MIN_PHOTOS ? " · Need at least 12" : ""));
         var best = selected.isEmpty() ? PcRouting.best(status, quality(), false) : status.get(selected);
         var splitBest = selected.isEmpty() ? PcRouting.best(status, quality(), true) : best;
-        boolean worthwhile = PcRouting.splitRecommended(count, splitBest, status);
+        boolean maximum = ScanQuality.MAXIMUM.key.equals(quality());
+        boolean incompatible = best != null && !best.supports(quality());
+        boolean worthwhile = !maximum && PcRouting.splitRecommended(count, splitBest, status);
         String hint = pcs.isEmpty() ? "Pair a PC to send these photos."
                 : best == null ? "Contour can wait for an available PC."
                 : selected.isEmpty() ? "Suggested PC · " + best.name() : "Selected PC · " + best.name();
-        if (worthwhile) hint += "\nSplit suggested · " + splitBest.name() + " and "
+        if (incompatible) hint = "Update " + best.name() + " to use Maximum detail.";
+        if (maximum) hint += "\nMaximum detail uses one updated PC and takes longer.";
+        else if (worthwhile) hint += "\nSplit suggested · " + splitBest.name() + " and "
                 + status.get(splitBest.partner()).name() + " are ready.";
         else hint += "\nSplit becomes available for larger scans when both linked PCs are idle.";
         recommendation.setText(hint);
         split.setEnabled(worthwhile);
         if (!worthwhile) split.setChecked(false);
-        submit.setEnabled(!staging && !pcs.isEmpty() && count >= PcClient.MIN_PHOTOS && count <= PcClient.MAX_PHOTOS);
+        submit.setEnabled(!staging && !incompatible && !pcs.isEmpty()
+                && count >= PcClient.MIN_PHOTOS && count <= PcClient.MAX_PHOTOS);
         submit.setAlpha(submit.isEnabled() ? 1f : .52f);
     }
 
@@ -393,7 +415,8 @@ public final class CompanionActivity extends Activity {
     }
 
     private String quality() {
-        return qualityPicker != null && qualityPicker.getSelectedItemPosition() == 1 ? "high" : "medium";
+        int index = qualityPicker == null ? 0 : Math.max(0, qualityPicker.getSelectedItemPosition());
+        return ScanQuality.values()[index].key;
     }
 
     private void pairDialog() {
@@ -526,20 +549,22 @@ public final class CompanionActivity extends Activity {
         updateForm();
         String target = selected;
         String quality = quality();
+        String title = scanTitle.getText().toString().trim();
         boolean useSplit = split.isChecked();
         boolean wifiOnly = wifi.isChecked();
         List<Uri> chosen = new ArrayList<>(photos);
         PhotoDraft captured = draft;
         work.execute(() -> {
             try {
-                RemoteStore.Transfer transfer = captured == null ? store.stage(chosen, target, quality, useSplit, wifiOnly)
-                        : store.stageCaptured(captured, target, quality, useSplit, wifiOnly);
+                RemoteStore.Transfer transfer = captured == null ? store.stage(chosen, target, quality, useSplit, wifiOnly, title)
+                        : store.stageCaptured(captured, target, quality, useSplit, wifiOnly, title);
                 boolean scheduled = PcUploadService.schedule(this, transfer);
                 if (PcRouting.network(this, wifiOnly, null) != null) sendNow(transfer);
                 ui.post(() -> {
                     staging = false;
                     if (isDestroyed()) return;
                     photos.clear();
+                    if (title.equals(scanTitle.getText().toString().trim())) scanTitle.setText("");
                     draft = null;
                     draftCount = 0;
                     render();

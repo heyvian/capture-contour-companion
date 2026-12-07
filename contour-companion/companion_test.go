@@ -151,6 +151,71 @@ func TestPairingScopeAndRetry(t *testing.T) {
 	}
 }
 
+func TestReprocessFromRetainedPhotos(t *testing.T) {
+	p, endpoint := testPeer(t, "Test")
+	phone, _ := pairPhone(t, p, endpoint)
+	other, _ := pairPhone(t, p, endpoint)
+	client := phone.client()
+	defer client.CloseIdleConnections()
+	otherClient := other.client()
+	defer otherClient.CloseIdleConnections()
+
+	photos := testPhotos(t)
+	title := "Pièce d’essai"
+	headers := map[string]string{"X-Contour-Quality": "medium",
+		"X-Contour-Upload": "11111111-2222-4333-8444-555555555555",
+		"X-Contour-Title":  base64.RawURLEncoding.EncodeToString([]byte(title))}
+	var original job
+	if err := phone.call(t.Context(), client, http.MethodPost, "/api/v1/jobs", "application/zip",
+		bytes.NewReader(photos), int64(len(photos)), headers, &original); err != nil {
+		t.Fatal(err)
+	}
+	if original.Title != title {
+		t.Fatalf("upload lost title: %q", original.Title)
+	}
+	p.s.finishJob(original.ID, "done", "", "Mesh", 100, 10)
+	path := "/api/v1/jobs/" + original.ID + "/reprocess"
+	reprocess := func(link pcLink, client *http.Client, path, quality string) (job, error) {
+		var result job
+		err := link.call(t.Context(), client, http.MethodPost, path, "", nil, 0,
+			map[string]string{"X-Contour-Quality": quality}, &result)
+		return result, err
+	}
+	if _, err := reprocess(other, otherClient, path, "extreme"); err == nil {
+		t.Fatal("another phone queued a copy of the original job")
+	}
+	if _, err := reprocess(phone, client, path, "medium"); err == nil {
+		t.Fatal("same-quality reprocessing was accepted")
+	}
+	high, err := reprocess(phone, client, path, "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.s.finishJob(high.ID, "done", "", "Mesh", 110, 15)
+	maximum, err := reprocess(phone, client, path, "extreme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := reprocess(phone, client, "/api/v1/jobs/"+high.ID+"/reprocess", "extreme")
+	if err != nil || again.ID != maximum.ID || maximum.ID == original.ID || maximum.Title != title ||
+		maximum.Photos != original.Photos || maximum.Status != "queued" || maximum.Quality != "extreme" {
+		t.Fatalf("unexpected reprocessing jobs: %+v, %+v, %v", maximum, again, err)
+	}
+	p.s.mu.Lock()
+	preserved := p.s.state.Jobs[0]
+	p.s.mu.Unlock()
+	if preserved.Status != "done" || preserved.ResultBytes != 100 {
+		t.Fatalf("original result changed: %+v", preserved)
+	}
+	if err := os.RemoveAll(p.s.jobDir(original.ID)); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := os.ReadFile(filepath.Join(p.s.jobDir(maximum.ID), "input.zip"))
+	if err != nil || !bytes.Equal(photos, archive) {
+		t.Fatalf("reprocess copy lost its source photos: %v", err)
+	}
+}
+
 func TestSplitAcrossTwoCompanions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test fixture uses a POSIX script")

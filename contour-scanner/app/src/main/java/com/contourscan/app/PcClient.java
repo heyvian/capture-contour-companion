@@ -63,18 +63,26 @@ final class PcClient {
 
     record Status(String id, String name, boolean ready, boolean busy, int queued,
                   String gpu, int vram, int cores, String partner, double medium, double high,
-                  boolean driverUpdating) {
+                  boolean driverUpdating, boolean extreme, double extremeSeconds) {
         int load() {
             return queued + (busy ? 1 : 0);
         }
 
         double seconds(String quality) {
-            return "high".equals(quality) ? high : medium;
+            return switch (quality) {
+                case "high" -> high;
+                case "extreme" -> extremeSeconds;
+                default -> medium;
+            };
+        }
+
+        boolean supports(String quality) {
+            return !ScanQuality.MAXIMUM.key.equals(quality) || extreme;
         }
     }
 
     record Result(String id, int photos, String state, String message, String kind, String mode, String quality,
-                  long created) {
+                  long created, String title) {
         static Result parse(JSONObject data) throws JSONException {
             long time = 0;
             try {
@@ -83,7 +91,7 @@ final class PcClient {
             }
             return new Result(data.getString("id"), data.getInt("photos"), data.getString("status"),
                     data.optString("message"), data.optString("resultKind"), data.optString("mode"),
-                    data.optString("quality"), time);
+                    data.optString("quality"), time, data.optString("title"));
         }
     }
 
@@ -219,7 +227,8 @@ final class PcClient {
                     data.getBoolean("busy"), data.getInt("queued"), hardware.optString("gpu"),
                     hardware.optInt("vram"), hardware.optInt("cores"), data.optString("partner"),
                     data.optDouble("mediumSeconds", 0), data.optDouble("highSeconds", 0),
-                    data.optBoolean("driverUpdating"));
+                    data.optBoolean("driverUpdating"), data.optBoolean("extreme"),
+                    data.optDouble("extremeSeconds", 0));
         } catch (JSONException error) {
             throw new IOException("The PC returned an invalid status.");
         }
@@ -246,6 +255,7 @@ final class PcClient {
             request.setRequestProperty("Content-Type", "application/zip");
             request.setRequestProperty("X-Contour-Upload", transfer.id());
             request.setRequestProperty("X-Contour-Quality", transfer.quality());
+            setTitle(request, transfer.title());
             request.setRequestProperty("X-Contour-Mode", transfer.split() ? "split" : "single");
             request.setFixedLengthStreamingMode(file.length());
             try (InputStream in = new FileInputStream(file); OutputStream out = request.getOutputStream()) {
@@ -259,6 +269,26 @@ final class PcClient {
         } finally {
             request.disconnect();
         }
+    }
+
+    static Result reprocess(Pc pc, Network network, String id, ScanQuality quality, String title) throws IOException {
+        HttpsURLConnection request = open(pc, network, "/api/v1/jobs/" + checkedID(id) + "/reprocess", 120_000, null);
+        try {
+            request.setRequestMethod("POST");
+            request.setRequestProperty("X-Contour-Quality", quality.key);
+            setTitle(request, title);
+            return Result.parse(readJson(request));
+        } catch (JSONException error) {
+            throw new IOException("The PC returned an invalid job confirmation.", error);
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    private static void setTitle(HttpsURLConnection request, String title) {
+        if (title.isEmpty()) return;
+        request.setRequestProperty("X-Contour-Title", Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(title.getBytes(StandardCharsets.UTF_8)));
     }
 
     static void download(Pc pc, Network network, String id, OutputStream out) throws IOException {

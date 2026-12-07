@@ -59,41 +59,40 @@ final class PhotoRecorder {
         return true;
     }
 
-    boolean save(Image image, Pose pose, long time, int focusX, int focusY) {
+    FocusQuality.Result save(Image image, Pose pose, long time, int focusX, int focusY, boolean tracked) {
         Rect crop = image.getCropRect();
         Image.Plane[] planes = image.getPlanes();
-        if (image.getFormat() != ImageFormat.YUV_420_888 || planes.length < 3 || !sharpEnough(image, planes[0], focusX, focusY)) {
-            return false;
-        }
+        if (image.getFormat() != ImageFormat.YUV_420_888 || planes.length < 3) return null;
+        FocusQuality.Result quality = focusQuality(image, planes[0], focusX, focusY, tracked);
+        if (quality == FocusQuality.Result.SOFT) return quality;
         int x = (crop.left + 1) & ~1;
         int y = (crop.top + 1) & ~1;
         int width = (crop.right - x) & ~1;
         int height = (crop.bottom - y) & ~1;
-        if (width < 320 || height < 320) return false;
+        if (width < 320 || height < 320) return null;
         int pixels = width * height;
         byte[] nv21 = new byte[pixels + pixels / 2];
         if (!copyPlane(planes[0], x, y, width, height, nv21, 0, width, 1)
                 || !copyPlane(planes[2], x / 2, y / 2, width / 2, height / 2, nv21, pixels, width, 2)
-                || !copyPlane(planes[1], x / 2, y / 2, width / 2, height / 2, nv21, pixels + 1, width, 2)) return false;
+                || !copyPlane(planes[1], x / 2, y / 2, width / 2, height / 2, nv21, pixels + 1, width, 2)) return null;
         lastPosition = pose;
         lastShot = time;
         saving = true;
         writer.execute(() -> writeJpeg(nv21, width, height));
-        return true;
+        return quality;
     }
 
-    private static boolean sharpEnough(Image image, Image.Plane luma, int x, int y) {
+    private static FocusQuality.Result focusQuality(Image image, Image.Plane luma, int x, int y, boolean tracked) {
         ByteBuffer pixels = luma.getBuffer();
         int start = pixels.position();
         int row = luma.getRowStride();
         int pixel = luma.getPixelStride();
         int width = image.getWidth();
         int height = image.getHeight();
-        int radius = Math.min(width, height) / 8;
-        FocusQuality.Result quality = FocusQuality.measure(
+        int radius = Math.min(width, height) / (tracked ? 14 : 8);
+        return FocusQuality.measure(
                 (px, py) -> pixels.get(start + py * row + px * pixel) & 255,
                 (px, py) -> true, x, y, radius, width, height);
-        return quality != FocusQuality.Result.SOFT;
     }
 
     private void writeJpeg(byte[] pixels, int width, int height) {

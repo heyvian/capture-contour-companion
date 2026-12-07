@@ -57,6 +57,7 @@ final class CaptureView extends GLSurfaceView {
             if (renderer.mode == ScanMode.OBJECT) return;
             renderer.subject.clear();
             renderer.lastAttempt = 0;
+            renderer.photoFocus = null;
             renderer.showMarker(null, 0);
         });
     }
@@ -67,6 +68,7 @@ final class CaptureView extends GLSurfaceView {
             renderer.subject.select(new SubjectTracker.ScreenPoint(x, y));
             renderer.appearance = null;
             renderer.lastAttempt = 0;
+            renderer.photoFocus = null;
         });
     }
 
@@ -111,6 +113,7 @@ final class CaptureView extends GLSurfaceView {
         private boolean dimensionsChanged;
         private boolean failed;
         private boolean subjectTracking;
+        private FocusQuality.Result photoFocus;
         private int width;
         private int height;
         private int displayRotation = -1;
@@ -174,9 +177,11 @@ final class CaptureView extends GLSurfaceView {
                     updateStatus("Tracking paused", trackingHint(camera));
                     return;
                 }
-                try (Image photo = photoFrame(frame, camera)) {
+                SubjectTracker.Projection photoTarget = mode == ScanMode.PHOTO && subjectTracking
+                        ? photoTarget(frame, camera) : null;
+                try (Image photo = photoFrame(frame, camera, photoTarget)) {
                     if (mode == ScanMode.PHOTO) {
-                        photoStatus();
+                        photoStatus(photoTarget);
                     } else if (subjectTracking || mode == ScanMode.OBJECT) {
                         trackedCapture(frame, camera, photo);
                     } else if (recording) {
@@ -197,13 +202,26 @@ final class CaptureView extends GLSurfaceView {
             }
         }
 
-        private Image photoFrame(Frame frame, Camera camera) {
+        private SubjectTracker.Projection photoTarget(Frame frame, Camera camera) {
+            long time = frame.getTimestamp();
+            if (subject.isSelecting() && !subject.acquirePhotoTarget(frame, width, height)) {
+                showMarker(new Marker(subject.pendingPoint(), null), time);
+                return null;
+            }
+            var target = subject.project(frame, camera.getPose(), width, height);
+            if (target == null) photoFocus = null;
+            showMarker(target == null ? null : new Marker(target.screen(), photoFocus), time);
+            return target;
+        }
+
+        private Image photoFrame(Frame frame, Camera camera, SubjectTracker.Projection photoTarget) {
             if (!recording || photos == null) return null;
             long time = frame.getTimestamp();
             Pose pose = camera.getPose();
             if (!photos.wantsFrame(time, pose)) return null;
             boolean useSubject = subjectTracking || mode == ScanMode.OBJECT;
-            SubjectTracker.Projection at = useSubject ? subject.project(frame, pose, width, height) : null;
+            SubjectTracker.Projection at = mode == ScanMode.PHOTO ? photoTarget
+                    : useSubject ? subject.project(frame, pose, width, height) : null;
             if (useSubject && at == null) return null;
             Image image;
             try {
@@ -221,7 +239,7 @@ final class CaptureView extends GLSurfaceView {
                     x = Math.round(pixel[0]);
                     y = Math.round(pixel[1]);
                 }
-                photos.save(image, pose, time, x, y);
+                photoFocus = photos.save(image, pose, time, x, y, at != null);
                 return image;
             } catch (RuntimeException error) {
                 image.close();
@@ -229,15 +247,27 @@ final class CaptureView extends GLSurfaceView {
             }
         }
 
-        private void photoStatus() {
-            if (!recording) {
-                updateStatus("Ready to capture photos", "Keep a still subject centered as you move around it.");
-            } else if (photos.storageFailed()) {
+        private void photoStatus(SubjectTracker.Projection target) {
+            if (photos.storageFailed()) {
                 updateStatus("Photo saving stopped", "Check your available storage. Saved photos are kept on this phone.");
             } else if (photos.count() >= PhotoRecorder.CAPTURE_LIMIT) {
                 updateStatus("Photo set complete", "Review the photos and send them to a paired PC.");
+            } else if (subjectTracking && !subject.hasSelection()) {
+                updateStatus("Tap your subject", "Choose a textured area to track for sharp photos.");
+            } else if (subjectTracking && target == null) {
+                if (subject.isSelecting()) {
+                    updateStatus("Finding focus target", "Move slightly or tap a more detailed part of the subject.");
+                } else {
+                    updateStatus("Focus target out of view", "Bring the marker back into view or tap a visible part.");
+                }
+            } else if (!recording) {
+                updateStatus("Ready to capture photos", subjectTracking
+                        ? "Tap Start scan, then keep the selected area in frame."
+                        : "Keep a still subject centered as you move around it.");
             } else if (photos.movingTooFast()) {
                 updateStatus("Move more slowly", "Hold the phone steady to give the camera sharper views.");
+            } else if (subjectTracking && photoFocus == FocusQuality.Result.SOFT) {
+                updateStatus("Selected area looks blurry", "Hold steady or center the marker to help autofocus.");
             } else {
                 updateStatus("Capturing photos automatically", photos.count() < PcClient.MIN_PHOTOS
                         ? "Move sideways and keep the subject in frame. Capture at least 12 photos."
