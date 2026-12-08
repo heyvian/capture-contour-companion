@@ -567,10 +567,7 @@ public final class MainActivity extends Activity {
         Reticle guide = new Reticle();
         final CaptureView[] current = new CaptureView[1];
         current[0] = new CaptureView(this, session, mode, objectSize, draft, status -> {
-            if (capture == current[0]) {
-                if (mode == ScanMode.OBJECT && status.frames() > 0) guide.selectionLocked = true;
-                updateCapture(status);
-            }
+            if (capture == current[0]) updateCapture(status);
         }, marker -> {
             if (capture == current[0]) guide.setMarker(marker);
         });
@@ -605,18 +602,13 @@ public final class MainActivity extends Activity {
         add(panel, statusHint, 4, -2);
         add(panel, statusCount, 7, -2);
         subjectTracking = new Switch(this);
-        if (mode == ScanMode.OBJECT) {
-            guide.setTracking(true);
-            subjectTracking.setText("Pause on blurry views");
-        } else if (mode == ScanMode.PHOTO) {
-            subjectTracking.setText("Track selected focus area");
-        } else {
-            subjectTracking.setText(R.string.subject_tracking);
-        }
+        subjectTracking.setText(R.string.subject_tracking);
+        subjectTracking.setChecked(mode != ScanMode.SPACE);
+        guide.setTracking(subjectTracking.isChecked());
         subjectTracking.setTextColor(TEXT);
         subjectTracking.setMinHeight(dp(48));
         subjectTracking.setOnCheckedChangeListener((view, enabled) -> {
-            if (mode != ScanMode.OBJECT) guide.setTracking(enabled);
+            guide.setTracking(enabled);
             current[0].setSubjectTracking(enabled);
         });
         add(panel, subjectTracking, 4, 48);
@@ -1147,7 +1139,6 @@ public final class MainActivity extends Activity {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final int touchSlop;
         private boolean tracking;
-        private boolean selectionLocked;
         private CaptureView.Marker marker;
         private float touchX;
         private float touchY;
@@ -1156,7 +1147,9 @@ public final class MainActivity extends Activity {
         Reticle() {
             super(MainActivity.this);
             touchSlop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
-            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            setClickable(true);
+            setFocusable(true);
+            setContentDescription(getString(R.string.choose_scan_subject));
             paint.setColor(0xc7dcffce);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dp(1.5f));
@@ -1165,21 +1158,16 @@ public final class MainActivity extends Activity {
         void setTracking(boolean enabled) {
             tracking = enabled;
             marker = null;
-            setClickable(enabled);
-            setFocusable(enabled);
-            setContentDescription(enabled ? getString(R.string.choose_scan_subject) : null);
-            setImportantForAccessibility(enabled ? IMPORTANT_FOR_ACCESSIBILITY_YES : IMPORTANT_FOR_ACCESSIBILITY_NO);
             invalidate();
         }
 
         void setMarker(CaptureView.Marker update) {
-            if (!tracking) return;
             marker = update;
             invalidate();
         }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
-            if (!tracking || processing || selectionLocked) return false;
+            if (processing) return false;
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN -> {
                     touchX = event.getX();
@@ -1203,9 +1191,10 @@ public final class MainActivity extends Activity {
 
         @Override public boolean performClick() {
             super.performClick();
-            if (!tracking || processing || selectionLocked || capture == null) return false;
+            if (processing || capture == null) return false;
             SubjectTracker.ScreenPoint point = tap == null ? new SubjectTracker.ScreenPoint(.5f, .5f) : tap;
             tap = null;
+            if (captureMode != ScanMode.OBJECT || startedCapture) subjectTracking.setChecked(true);
             setMarker(new CaptureView.Marker(point, null));
             capture.selectSubject(point.x(), point.y());
             return true;
@@ -1213,9 +1202,9 @@ public final class MainActivity extends Activity {
 
         @Override protected void onDraw(Canvas canvas) {
             if (tracking && marker == null) return;
-            float cx = tracking ? marker.point().x() * getWidth() : getWidth() / 2f;
-            float cy = tracking ? marker.point().y() * getHeight() : getHeight() / 2f;
-            paint.setColor(!tracking || marker.quality() == FocusQuality.Result.SHARP ? 0xc7dcffce : 0xf2ffd18a);
+            float cx = marker == null ? getWidth() / 2f : marker.point().x() * getWidth();
+            float cy = marker == null ? getHeight() / 2f : marker.point().y() * getHeight();
+            paint.setColor(marker == null || marker.quality() == FocusQuality.Result.SHARP ? 0xc7dcffce : 0xf2ffd18a);
             float edge = dp(31);
             float tick = dp(11);
             for (int x = -1; x <= 1; x += 2) {

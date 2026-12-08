@@ -191,7 +191,7 @@ public final class PcPhotoCaptureActivity extends ComponentActivity {
         progress = label("", 13, ACCENT);
         bottom.addView(progress);
         tracking = new Switch(this);
-        tracking.setText("Track subject");
+        tracking.setText(R.string.subject_tracking);
         tracking.setTextColor(TEXT);
         tracking.setChecked(follow);
         tracking.setOnCheckedChangeListener((view, checked) -> {

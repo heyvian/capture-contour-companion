@@ -20,7 +20,6 @@ final class SubjectTracker {
     private final Session session;
     private Anchor anchor;
     private ScreenPoint pending;
-    private FocusQuality.Result quality;
 
     SubjectTracker(Session session) {
         this.session = session;
@@ -35,7 +34,6 @@ final class SubjectTracker {
         if (anchor != null) anchor.detach();
         anchor = null;
         pending = null;
-        quality = null;
     }
 
     boolean hasSelection() {
@@ -103,18 +101,5 @@ final class SubjectTracker {
         float y = view[1] / height;
         if (x < .025f || x > .975f || y < .025f || y > .975f) return null;
         return new Projection(u, v, meters, new ScreenPoint(x, y));
-    }
-
-    FocusQuality.Result check(DepthFrame depth, Frame frame, Projection at) {
-        quality = depth.checkFocus(frame, at.u(), at.v(), at.meters());
-        return quality;
-    }
-
-    FocusQuality.Result quality() {
-        return quality;
-    }
-
-    void invalidateQuality() {
-        quality = null;
     }
 }

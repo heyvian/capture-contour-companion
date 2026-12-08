@@ -59,12 +59,13 @@ final class PhotoRecorder {
         return true;
     }
 
-    FocusQuality.Result save(Image image, Pose pose, long time, int focusX, int focusY, boolean tracked) {
+    FocusQuality.Result save(Image image, Pose pose, long time, int focusX, int focusY, boolean tracked,
+                             FocusQuality.Result checked) {
         Rect crop = image.getCropRect();
         Image.Plane[] planes = image.getPlanes();
         if (image.getFormat() != ImageFormat.YUV_420_888 || planes.length < 3) return null;
-        FocusQuality.Result quality = focusQuality(image, planes[0], focusX, focusY, tracked);
-        if (quality == FocusQuality.Result.SOFT) return quality;
+        FocusQuality.Result quality = checked == null ? focusQuality(image, planes[0], focusX, focusY, tracked) : checked;
+        if (quality == FocusQuality.Result.SOFT || quality == FocusQuality.Result.NO_SURFACE) return quality;
         int x = (crop.left + 1) & ~1;
         int y = (crop.top + 1) & ~1;
         int width = (crop.right - x) & ~1;

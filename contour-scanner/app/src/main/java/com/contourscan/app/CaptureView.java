@@ -1,6 +1,7 @@
 package com.contourscan.app;
 
 import android.content.Context;
+import android.hardware.camera2.CaptureResult;
 import android.media.Image;
 import android.opengl.GLES11Ext;
 import android.opengl.GLSurfaceView;
@@ -10,11 +11,13 @@ import com.google.ar.core.Anchor;
 import com.google.ar.core.Camera;
 import com.google.ar.core.Coordinates2d;
 import com.google.ar.core.Frame;
+import com.google.ar.core.ImageMetadata;
 import com.google.ar.core.Plane;
 import com.google.ar.core.Pose;
 import com.google.ar.core.Session;
 import com.google.ar.core.TrackingState;
 import com.google.ar.core.exceptions.CameraNotAvailableException;
+import com.google.ar.core.exceptions.MetadataNotFoundException;
 import com.google.ar.core.exceptions.NotYetAvailableException;
 import java.nio.FloatBuffer;
 import java.util.function.Consumer;
@@ -54,21 +57,24 @@ final class CaptureView extends GLSurfaceView {
     void setSubjectTracking(boolean enabled) {
         queueEvent(() -> {
             renderer.subjectTracking = enabled;
-            if (renderer.mode == ScanMode.OBJECT) return;
-            renderer.subject.clear();
+            if (!enabled) renderer.focus.clear();
             renderer.lastAttempt = 0;
-            renderer.photoFocus = null;
+            renderer.focusQuality = null;
             renderer.showMarker(null, 0);
         });
     }
 
     void selectSubject(float x, float y) {
         queueEvent(() -> {
-            if (renderer.mode == ScanMode.OBJECT ? renderer.anchor != null : !renderer.subjectTracking) return;
-            renderer.subject.select(new SubjectTracker.ScreenPoint(x, y));
-            renderer.appearance = null;
+            var target = new SubjectTracker.ScreenPoint(x, y);
+            if (renderer.object != null && renderer.anchor == null) {
+                renderer.object.select(target);
+                renderer.appearance = null;
+            } else if (renderer.subjectTracking) {
+                renderer.focus.select(target);
+            }
             renderer.lastAttempt = 0;
-            renderer.photoFocus = null;
+            renderer.focusQuality = null;
         });
     }
 
@@ -93,7 +99,8 @@ final class CaptureView extends GLSurfaceView {
         private final ObjectSize objectSize;
         private final Consumer<Status> listener;
         private final Consumer<Marker> markerListener;
-        private final SubjectTracker subject;
+        private final SubjectTracker object;
+        private final SubjectTracker focus;
         private final float[] projection = new float[16];
         private final float[] view = new float[16];
         private final float[] anchorTransform = new float[16];
@@ -113,7 +120,7 @@ final class CaptureView extends GLSurfaceView {
         private boolean dimensionsChanged;
         private boolean failed;
         private boolean subjectTracking;
-        private FocusQuality.Result photoFocus;
+        private FocusQuality.Result focusQuality;
         private int width;
         private int height;
         private int displayRotation = -1;
@@ -132,7 +139,9 @@ final class CaptureView extends GLSurfaceView {
             objectSize = size;
             this.listener = listener;
             this.markerListener = markerListener;
-            subject = new SubjectTracker(session);
+            object = mode == ScanMode.OBJECT ? new SubjectTracker(session) : null;
+            focus = new SubjectTracker(session);
+            subjectTracking = mode != ScanMode.SPACE;
         }
 
         @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
@@ -172,24 +181,14 @@ final class CaptureView extends GLSurfaceView {
                 Camera camera = frame.getCamera();
                 if (camera.getTrackingState() != TrackingState.TRACKING
                         || anchor != null && anchor.getTrackingState() != TrackingState.TRACKING) {
-                    subject.invalidateQuality();
+                    focusQuality = null;
                     showMarker(null, frame.getTimestamp());
                     updateStatus("Tracking paused", trackingHint(camera));
                     return;
                 }
-                SubjectTracker.Projection photoTarget = mode == ScanMode.PHOTO && subjectTracking
-                        ? photoTarget(frame, camera) : null;
-                try (Image photo = photoFrame(frame, camera, photoTarget)) {
-                    if (mode == ScanMode.PHOTO) {
-                        photoStatus(photoTarget);
-                    } else if (subjectTracking || mode == ScanMode.OBJECT) {
-                        trackedCapture(frame, camera, photo);
-                    } else if (recording) {
-                        capture(frame, camera, photo);
-                    } else if (fusion == null) {
-                        updateStatus("Ready to scan", "Aim at a textured surface and move slowly to the side.");
-                    }
-                }
+                Pose pose = camera.getPose();
+                if (mode == ScanMode.PHOTO) capturePhotos(frame, pose);
+                else captureDepth(frame, pose);
                 if (lastStatus != null) updateStatus(lastStatus.title(), lastStatus.hint());
                 if (anchor != null) drawCloud(camera, frame.getTimestamp());
             } catch (CameraNotAvailableException | RuntimeException error) {
@@ -202,178 +201,196 @@ final class CaptureView extends GLSurfaceView {
             }
         }
 
-        private SubjectTracker.Projection photoTarget(Frame frame, Camera camera) {
+        private void capturePhotos(Frame frame, Pose pose) {
             long time = frame.getTimestamp();
-            if (subject.isSelecting() && !subject.acquirePhotoTarget(frame, width, height)) {
-                showMarker(new Marker(subject.pendingPoint(), null), time);
-                return null;
-            }
-            var target = subject.project(frame, camera.getPose(), width, height);
-            if (target == null) photoFocus = null;
-            showMarker(target == null ? null : new Marker(target.screen(), photoFocus), time);
-            return target;
-        }
-
-        private Image photoFrame(Frame frame, Camera camera, SubjectTracker.Projection photoTarget) {
-            if (!recording || photos == null) return null;
-            long time = frame.getTimestamp();
-            Pose pose = camera.getPose();
-            if (!photos.wantsFrame(time, pose)) return null;
-            boolean useSubject = subjectTracking || mode == ScanMode.OBJECT;
-            SubjectTracker.Projection at = mode == ScanMode.PHOTO ? photoTarget
-                    : useSubject ? subject.project(frame, pose, width, height) : null;
-            if (useSubject && at == null) return null;
-            Image image;
-            try {
-                image = frame.acquireCameraImage();
-            } catch (NotYetAvailableException waitingForPhoto) {
-                return null;
-            }
-            try {
-                int x = image.getWidth() / 2;
-                int y = image.getHeight() / 2;
-                if (at != null) {
-                    float[] pixel = new float[2];
-                    frame.transformCoordinates2d(Coordinates2d.TEXTURE_NORMALIZED, new float[]{at.u(), at.v()},
-                            Coordinates2d.IMAGE_PIXELS, pixel);
-                    x = Math.round(pixel[0]);
-                    y = Math.round(pixel[1]);
-                }
-                photoFocus = photos.save(image, pose, time, x, y, at != null);
-                return image;
-            } catch (RuntimeException error) {
-                image.close();
-                throw error;
-            }
-        }
-
-        private void photoStatus(SubjectTracker.Projection target) {
             if (photos.storageFailed()) {
-                updateStatus("Photo saving stopped", "Check your available storage. Saved photos are kept on this phone.");
-            } else if (photos.count() >= PhotoRecorder.CAPTURE_LIMIT) {
+                updateStatus("Photo saving stopped", "Check storage. Earlier photos are saved.");
+                return;
+            }
+            if (photos.count() >= PhotoRecorder.CAPTURE_LIMIT) {
                 updateStatus("Photo set complete", "Review the photos and send them to a paired PC.");
-            } else if (subjectTracking && !subject.hasSelection()) {
-                updateStatus("Tap your subject", "Choose a textured area to track for sharp photos.");
-            } else if (subjectTracking && target == null) {
-                if (subject.isSelecting()) {
-                    updateStatus("Finding focus target", "Move slightly or tap a more detailed part of the subject.");
-                } else {
-                    updateStatus("Focus target out of view", "Bring the marker back into view or tap a visible part.");
-                }
-            } else if (!recording) {
+                return;
+            }
+
+            SubjectTracker.Projection at = null;
+            if (subjectTracking) {
+                if (focus.isSelecting()) focus.acquirePhotoTarget(frame, width, height);
+                at = focus.project(frame, pose, width, height);
+                if (!hasFocusView(focus, at, time)) return;
+                showMarker(new Marker(at.screen(), focusQuality), time);
+                if (pauseForAutofocus(frame, at)) return;
+            }
+            if (!recording) {
                 updateStatus("Ready to capture photos", subjectTracking
                         ? "Tap Start scan, then keep the selected area in frame."
                         : "Keep a still subject centered as you move around it.");
-            } else if (photos.movingTooFast()) {
-                updateStatus("Move more slowly", "Hold the phone steady to give the camera sharper views.");
-            } else if (subjectTracking && photoFocus == FocusQuality.Result.SOFT) {
-                updateStatus("Selected area looks blurry", "Hold steady or center the marker to help autofocus.");
+                return;
+            }
+            if (photos.wantsFrame(time, pose)) {
+                try (Image color = frame.acquireCameraImage()) {
+                    focusQuality = savePhoto(frame, pose, color, at, null);
+                    if (at != null) showMarker(new Marker(at.screen(), focusQuality), time);
+                } catch (NotYetAvailableException waitingForPhoto) {
+                    return;
+                }
+            }
+            if (photos.movingTooFast()) {
+                updateStatus("Move more slowly", "Hold the phone steady for sharper photos.");
+            } else if (subjectTracking && focusQuality == FocusQuality.Result.SOFT) {
+                updateStatus("Subject looks blurry", "Hold steady or center the marker to help autofocus.");
             } else {
                 updateStatus("Capturing photos automatically", photos.count() < PcClient.MIN_PHOTOS
-                        ? "Move sideways and keep the subject in frame. Capture at least 12 photos."
+                        ? "Move sideways. Capture at least 12 photos."
                         : "Cover the remaining sides, then review and send to PC.");
             }
         }
 
-        private void capture(Frame frame, Camera camera, Image photo) {
-            if (fusion != null && fusion.isFull()) {
-                updateStatus("Scan area full", "Finish to save this scan.");
+        private void captureDepth(Frame frame, Pose pose) {
+            long time = frame.getTimestamp();
+            SubjectTracker target = object != null && !focus.hasSelection() ? object : focus;
+            if (object != null && !object.hasSelection()) {
+                updateStatus("Tap your subject", "Tap inside the object's outline to set the scan area.");
                 return;
             }
-            long time = frame.getTimestamp();
-            if (time - lastAttempt < CAPTURE_INTERVAL) return;
-            lastAttempt = time;
-            Pose cameraPose = camera.getPose();
-            if (previousPose != null && !viewpointChanged(previousPose, cameraPose)) return;
-            try (Image depth = frame.acquireRawDepthImage16Bits()) {
-                if (depth.getTimestamp() == rawTimestamp) return;
-                try (Image confidence = frame.acquireRawDepthConfidenceImage();
-                     Image full = frame.acquireDepthImage16Bits();
-                     Image color = photo == null ? frame.acquireCameraImage() : null) {
-                    integrate(cameraPose, new DepthFrame(frame, full, photo == null ? color : photo), depth, confidence, null);
-                }
-            } catch (NotYetAvailableException waitingForDepth) {
-                if (frames == 0) {
-                    updateStatus("Finding depth", "Move sideways slowly and keep the scene well lit.");
-                }
+            if (object == null && !subjectTracking && !recording) {
+                updateStatus("Ready to scan", "Tap a surface to track it, or start a room sweep.");
+                return;
             }
-        }
+            SubjectTracker.Projection objectView = object == null ? null : object.project(frame, pose, width, height);
+            if (object != null && !object.isSelecting() && (objectView == null || objectView.meters() > mode.farDepth)) {
+                showMarker(null, time);
+                updateStatus("Object outside the scan view", "Bring the original object back into view or move closer.");
+                return;
+            }
 
-        private void trackedCapture(Frame frame, Camera camera, Image photo) {
-            long time = frame.getTimestamp();
-            if (!subject.hasSelection()) {
-                showMarker(null, time);
-                updateStatus("Tap your subject", "Tap well inside the object’s outline, away from any nearby clutter.");
-                return;
+            SubjectTracker.Projection at = target == object ? objectView : target.project(frame, pose, width, height);
+            if (subjectTracking) {
+                if (!target.isSelecting() && !hasFocusView(target, at, time)) return;
+                if (at != null && at.meters() > mode.farDepth) {
+                    showMarker(new Marker(at.screen(), null), time);
+                    updateStatus("Subject too far away", "Move closer or tap a nearer surface.");
+                    return;
+                }
             }
-            Pose cameraPose = camera.getPose();
-            SubjectTracker.Projection at = subject.project(frame, cameraPose, width, height);
-            if (at == null && !subject.isSelecting()) {
-                subject.invalidateQuality();
-                showMarker(null, time);
-                updateStatus("Subject out of view", "Bring it back into frame or tap the subject again.");
-                return;
-            }
-            if (at != null && at.meters() > mode.farDepth) {
-                subject.invalidateQuality();
-                showMarker(new Marker(at.screen(), null), time);
-                updateStatus("Subject too far away", "Move closer to resume capture.");
-                return;
-            }
-            showMarker(at == null ? new Marker(subject.pendingPoint(), null)
-                    : new Marker(at.screen(), subject.quality()), time);
+            if (target.isSelecting()) showMarker(new Marker(target.pendingPoint(), null), time);
+            else if (at != null) showMarker(new Marker(at.screen(), focusQuality), time);
+
             if (fusion != null && fusion.isFull()) {
                 updateStatus("Scan area full", "Finish to save this scan.");
                 return;
             }
             if (time - lastAttempt < CAPTURE_INTERVAL) return;
             lastAttempt = time;
+            boolean newView = previousPose == null || viewpointChanged(previousPose, pose);
+            if (object == null && !subjectTracking && !newView) return;
 
-            try (Image full = frame.acquireDepthImage16Bits();
-                 Image color = photo == null ? frame.acquireCameraImage() : null) {
-                DepthFrame data = new DepthFrame(frame, full, photo == null ? color : photo);
-                if (subject.isSelecting()) {
-                    if (!subject.acquire(data, frame, cameraPose, width, height, mode.farDepth)) {
-                        updateStatus("Finding subject depth", "Move slightly or tap a visible surface away from its edge.");
+            try (Image full = frame.acquireDepthImage16Bits(); Image color = frame.acquireCameraImage()) {
+                DepthFrame data = new DepthFrame(frame, full, color);
+                if (object != null && object.isSelecting()) {
+                    if (!object.acquire(data, frame, pose, width, height, mode.farDepth)) {
+                        updateStatus("Finding object depth", "Move slightly or tap a surface away from its edge.");
                         return;
                     }
-                    at = subject.project(frame, cameraPose, width, height);
-                    if (at == null) return;
+                    objectView = object.project(frame, pose, width, height);
+                    if (objectView == null) return;
                 }
-                if (mode == ScanMode.OBJECT && appearance == null) {
-                    appearance = data.appearance(at.u(), at.v(), at.meters());
+                if (subjectTracking && target == focus && focus.isSelecting()) {
+                    if (!focus.acquire(data, frame, pose, width, height, mode.farDepth)) {
+                        updateStatus("Finding focus area", "Move slightly or tap a visible surface with more detail.");
+                        return;
+                    }
+                    at = focus.project(frame, pose, width, height);
+                } else if (target == object) {
+                    at = objectView;
+                }
+                if (subjectTracking && !checkDepthFocus(frame, data, target, at)) return;
+                if (object != null && appearance == null) {
+                    appearance = data.appearance(objectView.u(), objectView.v(), objectView.meters());
                     if (appearance == null) {
-                        updateStatus("Finding the selected surface", "Hold steady or tap farther from the subject’s edge.");
+                        updateStatus("Finding the selected surface", "Hold steady or tap farther from the subject's edge.");
                         return;
                     }
                 }
-                FocusQuality.Result quality = subjectTracking ? subject.check(data, frame, at) : FocusQuality.Result.SHARP;
-                showMarker(new Marker(at.screen(), quality), time);
-                if (subjectTracking && !reportFocus(quality)) return;
-                if (!subjectTracking && !recording) updateStatus("Subject ready", "Tap Start scan to begin.");
-                if (!recording || previousPose != null && !viewpointChanged(previousPose, cameraPose)) return;
-
+                if (!recording) {
+                    updateStatus("Subject ready", "Tap Start scan to begin.");
+                    return;
+                }
+                if (photos != null && photos.wantsFrame(time, pose)) {
+                    savePhoto(frame, pose, color, subjectTracking ? at : objectView, focusQuality);
+                }
+                if (!newView) return;
                 try (Image depth = frame.acquireRawDepthImage16Bits();
                      Image confidence = frame.acquireRawDepthConfidenceImage()) {
-                    if (depth.getTimestamp() != rawTimestamp) integrate(cameraPose, data, depth, confidence, at);
+                    if (depth.getTimestamp() != rawTimestamp) integrate(pose, data, depth, confidence, objectView);
                 } catch (NotYetAvailableException waitingForRawDepth) {
-                    // A sharp camera view can arrive before a new depth measurement.
+                    // A sharp color image can arrive before a new depth measurement.
                 }
             } catch (NotYetAvailableException waitingForView) {
-                subject.invalidateQuality();
-                updateStatus("Checking subject", "Move slowly and keep the subject well lit.");
+                focusQuality = null;
+                if (frames == 0 || subjectTracking) {
+                    updateStatus("Finding depth", "Move slightly and keep the scene well lit.");
+                }
             }
         }
 
-        private boolean reportFocus(FocusQuality.Result quality) {
-            switch (quality) {
-                case NO_SURFACE -> updateStatus("Subject depth lost", "Bring the subject back into view or tap a visible part again.");
-                case LOW_DETAIL -> updateStatus("Focus unclear", "Tap a more detailed part of the subject.");
-                case SOFT -> updateStatus("Subject looks blurry", "Hold steady and bring the subject toward the center to help autofocus.");
-                case SHARP -> updateStatus(recording ? "Capturing sharp views" : "Subject ready",
-                        recording ? "Move slowly and keep the marker on the subject." : "Tap Start scan to begin.");
+        private boolean checkDepthFocus(Frame frame, DepthFrame data, SubjectTracker target,
+                                        SubjectTracker.Projection at) {
+            long time = frame.getTimestamp();
+            if (!hasFocusView(target, at, time) || pauseForAutofocus(frame, at)) return false;
+            focusQuality = data.checkFocus(frame, at.u(), at.v(), at.meters());
+            showMarker(new Marker(at.screen(), focusQuality), time);
+            if (focusQuality == FocusQuality.Result.NO_SURFACE) {
+                updateStatus("Selected surface is hidden", "Bring it back into view or tap a visible part.");
+                return false;
             }
-            return quality == FocusQuality.Result.SHARP || mode == ScanMode.OBJECT && quality == FocusQuality.Result.LOW_DETAIL;
+            if (focusQuality == FocusQuality.Result.SOFT) {
+                updateStatus("Subject looks blurry", "Hold steady or center the marker to help autofocus.");
+                return false;
+            }
+            return true;
+        }
+
+        private boolean hasFocusView(SubjectTracker target, SubjectTracker.Projection at, long time) {
+            if (at != null) return true;
+            focusQuality = null;
+            showMarker(target.isSelecting() ? new Marker(target.pendingPoint(), null) : null, time);
+            if (target.isSelecting()) {
+                updateStatus("Finding focus area", "Move slightly or tap a surface with more detail.");
+            } else if (!target.hasSelection()) {
+                updateStatus("Tap an area to track", "Choose a detail on the subject or surface.");
+            } else {
+                updateStatus("Selected area out of view", "Bring it back into view or tap a visible part.");
+            }
+            return false;
+        }
+
+        private boolean pauseForAutofocus(Frame frame, SubjectTracker.Projection at) {
+            try {
+                int state = frame.getImageMetadata().getInt(ImageMetadata.CONTROL_AF_STATE);
+                if (state != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+                        && state != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN) return false;
+            } catch (MetadataNotFoundException | NotYetAvailableException unavailable) {
+                // Some cameras do not report autofocus state. Keep using image sharpness.
+                return false;
+            }
+            focusQuality = null;
+            showMarker(new Marker(at.screen(), null), frame.getTimestamp());
+            updateStatus("Autofocus adjusting", "Hold the phone steady for a moment.");
+            return true;
+        }
+
+        private FocusQuality.Result savePhoto(Frame frame, Pose pose, Image color, SubjectTracker.Projection at,
+                                              FocusQuality.Result checked) {
+            int x = color.getWidth() / 2;
+            int y = color.getHeight() / 2;
+            if (at != null) {
+                float[] pixel = new float[2];
+                frame.transformCoordinates2d(Coordinates2d.TEXTURE_NORMALIZED, new float[]{at.u(), at.v()},
+                        Coordinates2d.IMAGE_PIXELS, pixel);
+                x = Math.round(pixel[0]);
+                y = Math.round(pixel[1]);
+            }
+            return photos.save(color, pose, frame.getTimestamp(), x, y, at != null, checked);
         }
 
         private void integrate(Pose cameraPose, DepthFrame data, Image depth, Image confidence,
@@ -382,7 +399,7 @@ final class CaptureView extends GLSurfaceView {
             anchor.getPose().inverse().compose(cameraPose).toMatrix(cameraToScan, 0);
             ForegroundMask mask = null;
             if (mode == ScanMode.OBJECT) {
-                float[] tap = subject.translation();
+                float[] tap = object.translation();
                 findSupportPlane(tap, data);
                 mask = data.foreground(cameraToScan, selected, tap[1] - anchor.getPose().ty(),
                         objectSize.radius, floor, mode.farDepth, appearance);
@@ -412,7 +429,7 @@ final class CaptureView extends GLSurfaceView {
                 return true;
             }
 
-            float[] center = ObjectDepth.captureCenter(subject.translation(), pose.getTranslation(), objectSize.radius);
+            float[] center = ObjectDepth.captureCenter(object.translation(), pose.getTranslation(), objectSize.radius);
             anchor = session.createAnchor(Pose.makeTranslation(center));
             fusion = new SparseFusion(objectSize.voxel, objectSize.radius, true);
             return true;

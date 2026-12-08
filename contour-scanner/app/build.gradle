@@ -12,8 +12,8 @@ android {
         applicationId 'com.contourscan.app'
         minSdk 26
         targetSdk 35
-        versionCode Integer.parseInt((project.findProperty('contourVersionCode') ?: '14').toString())
-        versionName project.findProperty('contourVersion') ?: '0.2.12'
+        versionCode Integer.parseInt((project.findProperty('contourVersionCode') ?: '15').toString())
+        versionName project.findProperty('contourVersion') ?: '0.2.13'
     }
 
     compileOptions {

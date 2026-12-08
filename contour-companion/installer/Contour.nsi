@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-!define APP_VERSION "0.2.12"
+!define APP_VERSION "0.2.13"
 !endif
 
 Name "Contour Companion"
