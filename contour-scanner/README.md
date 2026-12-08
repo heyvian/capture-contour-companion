@@ -16,15 +16,15 @@ The scan pipeline combines ARCore camera poses and confidence-filtered raw depth
 
 ### Send a built-in camera scan to the PC
 
-For fine detail, select **New scan → PC photo scan** or **Auto-capture photos** under PC processing. Keep the object still and centered as you move sideways around it. Contour saves overlapping JPEGs at the highest compatible ARCore camera image resolution it finds. After at least 12 photos, tap **Review and send**, select a PC and tap **Queue photo scan**. Captured scans start with **High detail** selected, and the queue respects your **Wait for Wi-Fi** setting.
+For fine detail, select **New scan → PC photo scan** or **Auto-capture photos** under PC processing. Keep the object still and centered as you move sideways around it. Contour saves overlapping JPEGs from the rear camera. After at least 12 photos, tap **Review and send**, select a PC and tap **Queue photo scan**. Captured scans start with **High detail** selected, and the queue respects your **Wait for Wi-Fi** setting.
 
-Turn on **Track selected focus area**, then tap a textured part of the subject. The marker follows that point as you move. Capture pauses when the marker leaves the frame or the selected area looks blurry. ARCore controls the camera's continuous autofocus.
+Tap a textured part of the subject to set the camera's autofocus. With **Track subject** enabled, Contour follows that area in the preview, moves the autofocus region when needed, and pauses capture if it loses the selected area or sees blur. Turn tracking off to lock focus at a tapped distance. **Camera options → Use AR camera** switches to the original ARCore capture path.
 
 Enter an optional **Scan title** before queuing photos. Open a saved scan and use **Scan options → Rename scan** to change its title in your phone library.
 
 **Maximum detail** uses COLMAP's Extreme preset on one updated PC. It can use photos at higher resolution and takes more time and GPU memory. To reuse an earlier photo set, open the PC model from **Your scans** and choose **Scan options → Reprocess at higher quality**. The PC uses the saved original photos and returns a separate result to the same library.
 
-Object scans also collect JPEGs while fusing depth. Tap **Send captured photos to PC** from the model review to use that photo set. To reuse or remove saved JPEGs, open **PC processing → Saved camera scans**. The PC photo mode needs ARCore camera tracking. Object and Space mesh capture also need ARCore Depth.
+Object scans also collect JPEGs while fusing depth. Tap **Send captured photos to PC** from the model review to use that photo set. To reuse or remove saved JPEGs, open **PC processing → Saved camera scans**. The AR camera needs ARCore camera tracking. Object and Space mesh capture need ARCore Depth.
 
 Open **PC processing** to resume existing queued uploads when a permitted route is available. Use **Retry now** on a waiting transfer to make another connection attempt. Wi-Fi-only transfers check the route used by the active VPN when one is connected.
 

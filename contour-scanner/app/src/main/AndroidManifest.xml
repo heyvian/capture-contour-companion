@@ -27,6 +27,8 @@
         </provider>
 
         <activity android:name=".CompanionActivity" android:exported="false" />
+        <activity android:name=".PcPhotoCaptureActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" />
         <service android:name=".PcUploadService" android:exported="true"
             android:permission="android.permission.BIND_JOB_SERVICE" />
 

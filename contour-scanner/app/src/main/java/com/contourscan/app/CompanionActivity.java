@@ -58,6 +58,7 @@ public final class CompanionActivity extends Activity {
     private static final int ACCENT = 0xffc7f990;
     private static final int PICK_PHOTOS = 112;
     private static final int SCAN_PAIRING_CODE = 114;
+    private static final int PC_PHOTO_CAPTURE = 115;
     private static final int SAVE_MODEL = 113;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService work = Executors.newSingleThreadExecutor();
@@ -492,7 +493,7 @@ public final class CompanionActivity extends Activity {
     }
 
     private void openCamera() {
-        startActivity(new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_START_PC_SCAN, true));
+        if (!staging) startActivityForResult(new Intent(this, PcPhotoCaptureActivity.class), PC_PHOTO_CAPTURE);
     }
 
     private void chooseCameraDraft() {
@@ -511,16 +512,18 @@ public final class CompanionActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Saved camera scans").setItems(names, (ignored, index) -> {
             PhotoDraft item = drafts.get(index);
             new AlertDialog.Builder(this).setTitle(names[index])
-                    .setPositiveButton("Use for this scan", (dialog, button) -> {
-                        draft = item;
-                        draftCount = item.photos().size();
-                        photos.clear();
-                        qualityPicker.setSelection(1);
-                        updateForm();
-                    })
+                    .setPositiveButton("Use for this scan", (dialog, button) -> selectCameraDraft(item))
                     .setNeutralButton("Delete photos", (dialog, button) -> confirmDeleteDraft(item))
                     .setNegativeButton("Cancel", null).show();
         }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void selectCameraDraft(PhotoDraft item) {
+        draft = item;
+        draftCount = item.photos().size();
+        photos.clear();
+        qualityPicker.setSelection(ScanQuality.HIGH.ordinal());
+        updateForm();
     }
 
     private void confirmDeleteDraft(PhotoDraft item) {
@@ -610,6 +613,13 @@ public final class CompanionActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PC_PHOTO_CAPTURE) {
+            if (result == RESULT_OK && data != null) {
+                PhotoDraft captured = PhotoDraft.find(this, data.getStringExtra(EXTRA_CAMERA_DRAFT));
+                if (captured != null) selectCameraDraft(captured);
+            }
+            return;
+        }
         if (request == SCAN_PAIRING_CODE) {
             String code = ScanIntentResult.parseActivityResult(result, data).getContents();
             if (code != null) pair(code);

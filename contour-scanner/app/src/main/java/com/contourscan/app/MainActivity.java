@@ -70,6 +70,7 @@ public final class MainActivity extends Activity {
     private static final int INK = Color.rgb(22, 36, 15);
     private static final int CAMERA_PERMISSION = 81;
     private static final int SAVE_DOCUMENT = 82;
+    private static final int PC_PHOTO_CAPTURE = 84;
 
     private final ExecutorService work = Executors.newSingleThreadExecutor();
     private final ExecutorService pcLookup = Executors.newSingleThreadExecutor();
@@ -343,7 +344,11 @@ public final class MainActivity extends Activity {
         if (checkingDevice || installRequested) return;
         List<ScanChoice> options = new ArrayList<>();
         for (ScanMode mode : ScanMode.values()) {
-            Runnable next = mode == ScanMode.OBJECT ? this::chooseObjectSize : () -> checkDevice(mode);
+            Runnable next = switch (mode) {
+                case PHOTO -> () -> startActivityForResult(new Intent(this, PcPhotoCaptureActivity.class), PC_PHOTO_CAPTURE);
+                case OBJECT -> this::chooseObjectSize;
+                case SPACE -> () -> checkDevice(mode);
+            };
             options.add(new ScanChoice(mode.title, mode.description, mode.icon, next));
         }
         showScanChoices("Choose scan mode", options, false);
@@ -991,6 +996,13 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PC_PHOTO_CAPTURE) {
+            if (result == RESULT_OK && data != null) {
+                PhotoDraft draft = PhotoDraft.find(this, data.getStringExtra(CompanionActivity.EXTRA_CAMERA_DRAFT));
+                if (draft != null) reviewCameraPhotos(draft);
+            }
+            return;
+        }
         if (request == AppUpdates.ALLOW_INSTALL) {
             appUpdates.installerSettingsReturned();
             return;
